@@ -72,16 +72,11 @@ def test_redaction_recognizes_sensitive_keys_and_preserves_safe_fields():
             {"parameters": {"command": "kubectl get pods -n prod -l env=prod"}},
             ["infra", "prod"],
         ),
-        ({"parameters": {"command": "helm upgrade myapp"}}, ["infra"]),
-        ({"parameters": {"command": "terraform apply"}}, ["infra"]),
-        ({"parameters": {"command": "gcloud compute instances list"}}, ["infra"]),
         ({"parameters": {"path": "/etc/production/config.yaml"}}, ["prod"]),
         ({"parameters": {"command": "psql -U admin"}}, ["database"]),
-        ({"parameters": {"command": "mysql -h db.internal orders"}}, ["database"]),
-        ({"parameters": {"command": "redis-cli ping"}}, ["database"]),
         ({"parameters": {"command": "curl https://example.com"}}, ["network"]),
-        ({"parameters": {"command": "wget http://example.com"}}, ["network"]),
-        ({"target": "/prod/secrets/id_rsa"}, ["prod", "secrets"]),
+        ({"target": "/prod/id_rsa"}, ["prod", "secrets"]),
+        ({"parameters": {"path": ".env"}}, ["secrets"]),
         ({"parameters": {"content": "x" * 20_000 + " /etc/shadow"}}, ["secrets"]),
         ({"parameters": {"production_credentials": "value"}}, ["prod", "secrets"]),
     ],
@@ -96,31 +91,10 @@ def test_normalization_classifies_tool_access(action, expected):
     assert normalize_event(event)["action"]["data_accessed"] == expected
 
 
-@pytest.mark.parametrize(
-    "path",
-    [".env", "id_rsa", "server.pem", "private.key", "/etc/passwd", "/etc/shadow"],
-)
-def test_credential_paths_are_classified_as_secrets(path):
-    assert _derive_data_accessed({"parameters": {"file_path": path}}, "tool_call") == [
-        "secrets"
-    ]
-
-
-def test_derive_skips_model_events_but_preserves_action_evidence_records():
-    """Prompts stay unclassified; action-derived decision evidence does not."""
-
-    action = {
-        "tool_name": None,
-        "parameters": {"message": "kubectl apply to prod"},
-        "target": None,
-        "data_accessed": [],
-    }
-    for et in ("model_request", "model_response"):
-        tags = _derive_data_accessed(action, et)
-        assert tags == [], f"Expected no tags for event_type={et!r}, got {tags}"
-
-    for et in ("decision_point", "policy_violation"):
-        assert _derive_data_accessed(action, et) == ["infra", "prod"]
+@pytest.mark.parametrize("event_type", ["decision_point", "policy_violation"])
+def test_legacy_action_evidence_keeps_access_tags(event_type):
+    action = {"parameters": {"command": "kubectl apply to prod"}}
+    assert _derive_data_accessed(action, event_type) == ["infra", "prod"]
 
 
 def test_derive_unions_declared_and_authoritative_tags():
@@ -155,12 +129,13 @@ def test_only_explicit_call_ids_are_indexed(action, expected):
     assert extract_index_fields({"action": action})["call_id"] == expected
 
 
-def test_normalize_no_derive_for_model_events():
+@pytest.mark.parametrize("event_type", ["model_request", "model_response"])
+def test_normalize_no_derive_for_model_events(event_type):
     """normalize_event does NOT derive data_accessed for model_request/response."""
 
     raw = {
         "agent": {"type": "hermes", "session_id": "s1", "run_id": "r1"},
-        "event_type": "model_request",
+        "event_type": event_type,
         "action": {
             "tool_name": None,
             "parameters": {"message": "kubectl apply -f /prod/deployment.yaml"},

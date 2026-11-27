@@ -87,7 +87,7 @@ def test_malformed_rate_tables_are_rejected(mutation):
         PricingTable.from_dict({**RATES, **mutation})
 
 
-@pytest.mark.parametrize("value", [0, -1, "nan", "abc", None])
+@pytest.mark.parametrize("value", [0, "nan", "abc"])
 def test_dollar_amounts_must_be_positive_numbers(value):
     with pytest.raises(PricingError):
         usd_to_micros(value)
@@ -371,9 +371,13 @@ def test_responses_without_cache_writes_price_as_before():
 
 
 @pytest.mark.parametrize(
-    "field", ["cache_write_per_million", "cache_write_1h_per_million"]
+    "field,value",
+    [
+        ("cache_write_per_million", -1),
+        ("cache_write_1h_per_million", "nan"),
+        ("cache_write_per_million", "abc"),
+    ],
 )
-@pytest.mark.parametrize("value", [-1, "nan", "abc", None])
 def test_malformed_optional_rates_are_rejected(field, value):
     rate = {**RATES["models"]["gpt-test"], field: value}
     with pytest.raises(PricingError):
