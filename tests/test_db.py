@@ -60,54 +60,42 @@ def test_insert_normalizes_and_redacts_stored_events(tmp_path):
         db.close()
 
 
-def test_db_lifecycle():
-    """Create DB, insert events from different agents, verify schema version."""
+@pytest.fixture
+def db(tmp_path):
+    database = AuditDB(str(tmp_path / "audit.db"))
+    yield database
+    database.close()
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = os.path.join(tmpdir, "test_audit.db")
-        db = AuditDB(db_path)
 
-        # Schema version should match this build.
-        stats = db.get_stats()
-        assert stats["schema_version"] == SCHEMA_VERSION, (
-            f"Expected schema_version={SCHEMA_VERSION}, got {stats['schema_version']}"
-        )
-        assert stats["total_events"] == 0
+def observation(event_type, *, agent="hermes", run="r1", turn=1, call_id=None):
+    action = {"tool_name": "read_file"} if event_type.startswith("tool_") else {}
+    if call_id is not None:
+        action["call_id"] = call_id
+    return {
+        "agent": {"type": agent, "session_id": "session", "run_id": run},
+        "event_type": event_type,
+        "action": action,
+        "outcome": {"status": "success"},
+        "context": {"turn_number": turn},
+    }
 
-        # Insert events from different agent types
-        session_ids = {}
-        for agent_type in ("hermes", "claude_code", "codex"):
-            sid = uuid.uuid4().hex
-            session_ids[agent_type] = sid
-            for i in range(3):
-                eid = db.insert_event(
-                    {
-                        "agent": {
-                            "type": agent_type,
-                            "session_id": sid,
-                            "run_id": uuid.uuid4().hex,
-                        },
-                        "event_type": "tool_call" if i % 2 == 0 else "model_response",
-                        "action": {
-                            "tool_name": "read_file" if i % 2 == 0 else None,
-                            "parameters": {"path": f"/tmp/file_{i}.txt"},
-                            "data_accessed": ["prod_db"] if i == 0 else [],
-                        },
-                        "outcome": {"status": "success", "summary": f"step {i}"},
-                        "context": {"turn_number": i, "user_message": f"do step {i}"},
-                    }
-                )
-                assert eid, "insert_event should return event_id"
 
-        stats2 = db.get_stats()
-        assert stats2["total_events"] == 9
-        assert stats2["events_by_agent"]["hermes"] == 3
-        assert stats2["events_by_agent"]["claude_code"] == 3
-        assert stats2["events_by_agent"]["codex"] == 3
-        assert stats2["events_by_type"]["tool_call"] == 6
-        assert stats2["events_by_type"]["model_response"] == 3
+def test_database_stats(db):
+    stats = db.get_stats()
+    assert stats["schema_version"] == SCHEMA_VERSION
+    assert stats["total_events"] == 0
 
-        db.close()
+    db.insert_events(
+        [
+            observation("tool_call"),
+            observation("model_response", agent="codex"),
+            observation("tool_call", agent="claude_code"),
+        ]
+    )
+    stats = db.get_stats()
+    assert stats["total_events"] == 3
+    assert stats["events_by_agent"] == {"hermes": 1, "codex": 1, "claude_code": 1}
+    assert stats["events_by_type"] == {"tool_call": 2, "model_response": 1}
 
 
 def test_in_memory_database_persists_across_operation_connections():
@@ -131,256 +119,61 @@ def test_in_memory_database_persists_across_operation_connections():
     db.close()
 
 
-def test_query_filters():
-    """Query supports filtering by agent_type, event_type, time range, data_accessed, pagination."""
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = os.path.join(tmpdir, "test_query.db")
-        db = AuditDB(db_path)
-
-        sid = uuid.uuid4().hex
-
-        # Insert events with known timestamps
-        for i in range(5):
-            ts = f"2026-07-05T10:0{i}:00.000Z"
-            db.insert_event(
-                {
-                    "event_id": f"evt_{i}",
-                    "timestamp": ts,
-                    "agent": {"type": "hermes", "session_id": sid, "run_id": "r1"},
-                    "event_type": "tool_call" if i < 3 else "model_response",
-                    "action": {
-                        "tool_name": "read_file",
-                        "parameters": {},
-                        "data_accessed": ["customer_db"] if i == 0 else ["config"],
-                    },
-                    "outcome": {"status": "success"},
-                    "context": {"turn_number": i},
-                }
-            )
-
-        # Filter by agent_type
-        results = db.query(agent_type="hermes")
-        assert len(results) == 5
-
-        # Filter by event_type
-        results = db.query(event_type="tool_call")
-        assert len(results) == 3
-
-        # Filter by time range
-        results = db.query(since="2026-07-05T10:03:00.000Z")
-        assert len(results) == 2  # evt_3, evt_4
-
-        results = db.query(until="2026-07-05T10:01:00.000Z")
-        assert len(results) == 2  # evt_0, evt_1
-
-        results = db.query(
-            since="2026-07-05T10:01:00.000Z", until="2026-07-05T10:03:00.000Z"
-        )
-        assert len(results) == 3  # evt_1, evt_2, evt_3
-
-        # Filter by data_accessed
-        results = db.query(data_accessed="customer_db")
-        assert len(results) == 1
-        assert results[0]["event_id"] == "evt_0"
-
-        results = db.query(data_accessed="config")
-        assert len(results) == 4
-
-        # Pagination
-        results = db.query(limit=2, offset=1)
-        assert len(results) == 2
-
-        # Multi-filter
-        results = db.query(agent_type="hermes", event_type="tool_call", limit=10)
-        assert len(results) == 3
-
-        db.close()
-
-
-def test_evidence_chain():
-    """Evidence chain reconstructs the decision path around a tool call (turn-number path)."""
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = os.path.join(tmpdir, "test_chain.db")
-        db = AuditDB(db_path)
-
-        sid = uuid.uuid4().hex
-
-        # Simulate a realistic agent turn:
-        # Turn 1: user message -> model_request -> tool_call -> tool_result -> model_response
-        # Each turn shares a run_id; different turns use different run_ids.
-        events = [
-            {  # 0: user message / model request (turn 1)
-                "agent": {"type": "hermes", "session_id": sid, "run_id": "r1"},
-                "event_type": "model_request",
-                "action": {"tool_name": None, "parameters": {}, "data_accessed": []},
-                "outcome": {"status": "success", "summary": "Deciding to read config"},
-                "context": {
-                    "turn_number": 1,
-                    "user_message": "Show me the production database config",
-                },
-            },
-            {  # 1: tool_call (turn 1) — no explicit call_id, so falls back to turn-number chain
-                "agent": {"type": "hermes", "session_id": sid, "run_id": "r1"},
-                "event_type": "tool_call",
-                "action": {
-                    "tool_name": "read_file",
-                    "parameters": {"path": "/etc/app/production.yaml"},
-                    "data_accessed": ["prod_config"],
-                },
-                "outcome": {"status": "success"},
-                "context": {
-                    "turn_number": 1,
-                    "reasoning": "Need to read prod config to answer",
-                },
-            },
-            {  # 2: tool_result (turn 1)
-                "agent": {"type": "hermes", "session_id": sid, "run_id": "r1"},
-                "event_type": "tool_result",
-                "action": {
-                    "tool_name": "read_file",
-                    "parameters": {"path": "/etc/app/production.yaml"},
-                    "data_accessed": ["prod_config"],
-                },
-                "outcome": {
-                    "status": "success",
-                    "summary": "Read 200 lines from production.yaml",
-                },
-                "context": {"turn_number": 1},
-            },
-            {  # 3: model_response (turn 1)
-                "agent": {"type": "hermes", "session_id": sid, "run_id": "r1"},
-                "event_type": "model_response",
-                "action": {"tool_name": None, "parameters": {}, "data_accessed": []},
-                "outcome": {
-                    "status": "success",
-                    "summary": "Database host is db.internal:5432",
-                },
-                "context": {"turn_number": 1},
-                "cost": {"tokens_in": 1200, "tokens_out": 400, "estimated_usd": 0.003},
-            },
-            {  # 4: unrelated next turn (different run_id, turn 3 → should NOT be in chain)
-                "agent": {"type": "hermes", "session_id": sid, "run_id": "r2"},
-                "event_type": "model_request",
-                "action": {"tool_name": None, "parameters": {}, "data_accessed": []},
-                "outcome": {"status": "success"},
-                "context": {"turn_number": 3, "user_message": "Now deploy it"},
-            },
+def test_query_filters_and_pagination(db):
+    for i, (kind, tag) in enumerate(
+        [
+            ("tool_call", "customer_db"),
+            ("tool_call", "config"),
+            ("model_response", "config"),
         ]
+    ):
+        event = observation(kind, agent="codex" if i == 1 else "hermes")
+        event["event_id"] = f"e{i}"
+        event["timestamp"] = f"2026-07-05T10:0{i}:00.000Z"
+        event["action"]["data_accessed"] = [tag]
+        db.insert_event(event)
 
-        event_ids = []
-        for evt in events:
-            eid = db.insert_event(evt)
-            event_ids.append(eid)
+    def ids(**filters):
+        return [e["event_id"] for e in db.query(**filters)]
 
-        # Get evidence chain for the tool_call (event index 1)
-        # tool_call has no explicit call_id and no target → falls back to turn-number chain
-        chain = db.get_evidence_chain(event_ids[1])
-        assert len(chain) == 4, f"Expected 4 events in chain, got {len(chain)}"
-
-        # Chain should be in chronological order
-        assert chain[0]["event_type"] == "model_request"
-        assert chain[1]["event_type"] == "tool_call"
-        assert chain[2]["event_type"] == "tool_result"
-        assert chain[3]["event_type"] == "model_response"
-
-        # Turn 3 event should NOT be in chain
-        chain_ids = {e["event_id"] for e in chain}
-        assert event_ids[4] not in chain_ids, (
-            "Unrelated turn leaked into evidence chain"
-        )
-
-        # Chain for non-existent event
-        empty_chain = db.get_evidence_chain("nonexistent")
-        assert empty_chain == []
-
-        db.close()
+    assert ids(agent_type="hermes") == ["e2", "e0"]
+    assert ids(event_type="tool_call") == ["e1", "e0"]
+    assert ids(agent_type="hermes", event_type="tool_call") == ["e0"]
+    assert ids(data_accessed="config") == ["e2", "e1"]
+    middle = "2026-07-05T10:01:00.000Z"
+    assert ids(since=middle) == ["e2", "e1"]
+    assert ids(until=middle) == ["e1", "e0"]
+    assert ids(since=middle, until=middle) == ["e1"]
+    assert ids(limit=1, offset=1) == ["e1"]
 
 
-def test_evidence_chain_via_call_id():
-    """Evidence chain uses call_id + run_id when available (call_id path)."""
+def test_evidence_chain_by_turn(db):
+    previous = db.insert_event(observation("model_request", turn=1))
+    anchor = db.insert_event(observation("tool_call", turn=2))
+    following = db.insert_event(observation("model_response", turn=3))
+    db.insert_event(observation("model_request", turn=4))
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = os.path.join(tmpdir, "test_chain_callid.db")
-        db = AuditDB(db_path)
+    assert [e["event_id"] for e in db.get_evidence_chain(anchor)] == [
+        previous,
+        anchor,
+        following,
+    ]
+    assert db.get_evidence_chain("missing") == []
 
-        sid = uuid.uuid4().hex
-        call_id = "call-abc-123"
 
-        # Exchange: model_request + tool_call + tool_result + model_response
-        # All share run_id "run-turn1"; tool_call and tool_result share call_id
-        events = [
-            {
-                "agent": {"type": "hermes", "session_id": sid, "run_id": "run-turn1"},
-                "event_type": "model_request",
-                "action": {"tool_name": None, "parameters": {}, "data_accessed": []},
-                "outcome": {"status": "success"},
-                "context": {"turn_number": 1},
-            },
-            {
-                "agent": {"type": "hermes", "session_id": sid, "run_id": "run-turn1"},
-                "event_type": "tool_call",
-                "action": {
-                    "tool_name": "bash",
-                    "parameters": {"command": "ls /prod/"},
-                    "call_id": call_id,
-                    "data_accessed": ["prod"],
-                },
-                "outcome": {"status": "success"},
-                "context": {"turn_number": 1},
-            },
-            {
-                "agent": {"type": "hermes", "session_id": sid, "run_id": "run-turn1"},
-                "event_type": "tool_result",
-                "action": {
-                    "tool_name": "bash",
-                    "parameters": {},
-                    "call_id": call_id,
-                    "data_accessed": ["prod"],
-                },
-                "outcome": {"status": "success", "summary": "config.yaml"},
-                "context": {"turn_number": 1},
-            },
-            {
-                "agent": {"type": "hermes", "session_id": sid, "run_id": "run-turn1"},
-                "event_type": "model_response",
-                "action": {"tool_name": None, "parameters": {}, "data_accessed": []},
-                "outcome": {"status": "success", "summary": "Listed files"},
-                "context": {"turn_number": 1},
-            },
-            {  # Unrelated turn 2 with different run_id — must NOT appear in chain
-                "agent": {"type": "hermes", "session_id": sid, "run_id": "run-turn2"},
-                "event_type": "model_request",
-                "action": {"tool_name": None, "parameters": {}, "data_accessed": []},
-                "outcome": {"status": "success"},
-                "context": {"turn_number": 2},
-            },
-        ]
+def test_evidence_chain_by_call_and_run(db):
+    request = db.insert_event(observation("model_request"))
+    anchor = db.insert_event(observation("tool_call", call_id="call-1"))
+    result = db.insert_event(observation("tool_result", run="r2", call_id="call-1"))
+    response = db.insert_event(observation("model_response"))
+    db.insert_event(observation("tool_call", run="r2", call_id="other"))
 
-        event_ids = []
-        for evt in events:
-            eid = db.insert_event(evt)
-            event_ids.append(eid)
-
-        # Get evidence chain anchored on the tool_call (has explicit call_id)
-        chain = db.get_evidence_chain(event_ids[1])
-
-        # Chain should contain all 4 events from run-turn1 (via run_id match)
-        # plus the tool_call and tool_result (via call_id match) — total 4 distinct events
-        assert len(chain) == 4, f"Expected 4 events in call_id chain, got {len(chain)}"
-
-        chain_types = [e["event_type"] for e in chain]
-        assert "tool_call" in chain_types
-        assert "tool_result" in chain_types
-        assert "model_request" in chain_types
-        assert "model_response" in chain_types
-
-        # Unrelated turn 2 event must not be in chain
-        chain_ids = {e["event_id"] for e in chain}
-        assert event_ids[4] not in chain_ids, "Unrelated turn leaked into call_id chain"
-
-        db.close()
+    assert [e["event_id"] for e in db.get_evidence_chain(anchor)] == [
+        request,
+        anchor,
+        result,
+        response,
+    ]
 
 
 def test_evidence_chain_temporal_fallback_parses_iso8601():
@@ -420,78 +213,16 @@ def test_evidence_chain_temporal_fallback_parses_iso8601():
         db.close()
 
 
-def test_tool_result_replays_are_preserved():
-    """Repeated tool_result observations with one call_id remain distinct."""
+@pytest.mark.parametrize("event_type", ["tool_call", "tool_result"])
+def test_repeated_deliveries_are_preserved(db, event_type):
+    event = observation(event_type, call_id="same-call")
+    first = db.insert_event(event)
+    second = db.insert_event(event)
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = os.path.join(tmpdir, "test_dedup.db")
-        db = AuditDB(db_path)
-
-        sid = uuid.uuid4().hex
-        call_id = "provider-call-xyz-789"
-
-        base_event = {
-            "agent": {"type": "hermes", "session_id": sid, "run_id": "r1"},
-            "event_type": "tool_result",
-            "action": {
-                "tool_name": "bash",
-                "parameters": {"output": "hello"},
-                "call_id": call_id,
-                "data_accessed": [],
-            },
-            "outcome": {"status": "success", "summary": "done"},
-            "context": {"turn_number": 1},
-        }
-
-        # Re-delivery is itself audit evidence, even when the payload matches.
-        eid1 = db.insert_event(dict(base_event))
-        eid2 = db.insert_event(dict(base_event))
-
-        assert eid1 and eid2
-        assert eid1 != eid2
-        stats = db.get_stats()
-        assert stats["total_events"] == 2
-        assert db.get_chain_checkpoint()["event_count"] == 2
-        assert db.verify_chain()["valid"]
-
-        db.close()
-
-
-def test_tool_call_replays_are_preserved():
-    """Repeated tool_call observations with one call_id remain distinct."""
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = os.path.join(tmpdir, "test_dedup_call.db")
-        db = AuditDB(db_path)
-
-        sid = uuid.uuid4().hex
-        call_id = "call-dedup-001"
-
-        base = {
-            "agent": {"type": "claude_code", "session_id": sid, "run_id": "r1"},
-            "event_type": "tool_call",
-            "action": {
-                "tool_name": "Write",
-                "parameters": {"file_path": "/tmp/test.txt", "content": "hello"},
-                "call_id": call_id,
-                "data_accessed": [],
-            },
-            "outcome": {"status": "success"},
-            "context": {"turn_number": 3},
-        }
-
-        eid1 = db.insert_event(dict(base))
-        eid2 = db.insert_event(dict(base))
-        eid3 = db.insert_event(dict(base))
-
-        assert len({eid1, eid2, eid3}) == 3
-
-        results = db.query(event_type="tool_call")
-        assert len(results) == 3
-        assert db.get_chain_checkpoint()["event_count"] == 3
-        assert db.verify_chain()["valid"]
-
-        db.close()
+    assert first != second
+    assert {e["event_id"] for e in db.query()} == {first, second}
+    assert db.get_chain_checkpoint()["event_count"] == 2
+    assert db.verify_chain()["valid"]
 
 
 def test_call_id_is_correlation_not_idempotency():
