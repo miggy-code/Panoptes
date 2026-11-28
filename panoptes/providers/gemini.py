@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from typing import Any
 from urllib.parse import urlparse
 
@@ -14,7 +15,7 @@ from .base import (
     _parse_sse_events,
     _route_matches,
     _strict_json_loads,
-    _usage_count,
+    _total_usage_count,
 )
 
 # Gemini's OpenAI-compatible routes (/v1beta/openai/...) are deliberately
@@ -64,42 +65,46 @@ def _optional_id(value: Any, *, source: str) -> str | None:
     return value
 
 
-def _gemini_parts(payload: dict, *, source: str) -> list[dict]:
+def _candidates(payload: dict, source: str) -> Iterator[tuple[int, dict]]:
     candidates = payload.get("candidates", [])
     if not isinstance(candidates, list):
         raise SSEParseError(f"{source} candidates must be a list")
-    parts: list[dict] = []
-    for candidate_index, candidate in enumerate(candidates):
+    seen: set[int] = set()
+    for position, candidate in enumerate(candidates):
         if not isinstance(candidate, dict):
+            raise SSEParseError(f"{source} candidate {position} must be an object")
+        index = candidate.get("index", position)
+        if type(index) is not int or index < 0 or index in seen:
             raise SSEParseError(
-                f"{source} candidate {candidate_index} must be an object"
+                f"{source} contains an invalid or duplicate candidate index"
             )
-        content = candidate.get("content") or {}
-        if not isinstance(content, dict):
+        seen.add(index)
+        yield index, candidate
+
+
+def _candidate_parts(candidate: dict, source: str) -> list[dict]:
+    content = candidate.get("content") or {}
+    if not isinstance(content, dict):
+        raise SSEParseError(f"{source} content must be an object")
+    raw_parts = content.get("parts", [])
+    if not isinstance(raw_parts, list):
+        raise SSEParseError(f"{source} parts must be a list")
+    for part_index, part in enumerate(raw_parts):
+        if not isinstance(part, dict):
+            raise SSEParseError(f"{source} part {part_index} must be an object")
+        unknown = set(part) - _GEMINI_PART_FIELDS - _GEMINI_PART_METADATA
+        if unknown:
             raise SSEParseError(
-                f"{source} candidate {candidate_index} content must be an object"
+                f"{source} part {part_index} has unsupported fields: "
+                + ", ".join(sorted(str(key) for key in unknown))
             )
-        raw_parts = content.get("parts", [])
-        if not isinstance(raw_parts, list):
+        payload_fields = set(part) & _GEMINI_PART_FIELDS
+        if len(payload_fields) != 1:
             raise SSEParseError(
-                f"{source} candidate {candidate_index} parts must be a list"
+                f"{source} part {part_index} must contain exactly one payload"
             )
-        for part_index, part in enumerate(raw_parts):
-            if not isinstance(part, dict):
-                raise SSEParseError(f"{source} part {part_index} must be an object")
-            unknown = set(part) - _GEMINI_PART_FIELDS - _GEMINI_PART_METADATA
-            if unknown:
-                raise SSEParseError(
-                    f"{source} part {part_index} has unsupported fields: "
-                    + ", ".join(sorted(str(key) for key in unknown))
-                )
-            payload_fields = set(part) & _GEMINI_PART_FIELDS
-            if len(payload_fields) != 1:
-                raise SSEParseError(
-                    f"{source} part {part_index} must contain exactly one payload"
-                )
-            parts.append(part)
-    return parts
+
+    return raw_parts
 
 
 def _gemini_tool_type(item: dict, *, source: str) -> str:
@@ -126,6 +131,171 @@ def _gemini_tool_parameters(item: dict) -> dict:
             "signature",
         }
     }
+
+
+def _candidate_tool_calls(parts: list[dict]) -> list[dict]:
+    events: list[dict] = []
+    code_results: dict[str | None, dict] = {}
+    tool_results: dict[str | None, dict] = {}
+    code_results_without_id: list[dict] = []
+    tool_results_without_id: list[dict] = []
+    for part in parts:
+        if "codeExecutionResult" in part:
+            result = part["codeExecutionResult"]
+            if not isinstance(result, dict):
+                raise SSEParseError("Gemini codeExecutionResult must be an object")
+            result_id = _optional_id(
+                result.get("id"),
+                source="Gemini codeExecutionResult id",
+            )
+            if result_id is None:
+                code_results_without_id.append(result)
+            elif result_id in code_results:
+                raise SSEParseError(f"duplicate Gemini code result id {result_id!r}")
+            else:
+                code_results[result_id] = result
+        elif "toolResponse" in part:
+            result = part["toolResponse"]
+            if not isinstance(result, dict):
+                raise SSEParseError("Gemini toolResponse must be an object")
+            result_id = _optional_id(
+                result.get("id"),
+                source="Gemini toolResponse id",
+            )
+            if result_id is None:
+                tool_results_without_id.append(result)
+            elif result_id in tool_results:
+                raise SSEParseError(f"duplicate Gemini tool response id {result_id!r}")
+            else:
+                tool_results[result_id] = result
+
+    code_result_index = 0
+    tool_result_index = 0
+    for part in parts:
+        if "functionCall" in part:
+            fc = part["functionCall"]
+            if not isinstance(fc, dict):
+                raise SSEParseError("Gemini functionCall must be an object")
+            name = _required_text(
+                fc.get("name"),
+                source="Gemini functionCall name",
+            )
+            args = fc.get("args", {})
+            if not isinstance(args, dict):
+                raise SSEParseError("Gemini functionCall args must be an object")
+            events.append(
+                {
+                    "tool_name": name,
+                    "parameters": args,
+                    # Gemini 3 emits an id for correlated function calls;
+                    # older responses may omit it. Never fabricate the
+                    # universal-schema correlation identifier.
+                    "call_id": _optional_id(
+                        fc.get("id"),
+                        source="Gemini functionCall id",
+                    ),
+                }
+            )
+        elif "executableCode" in part:
+            code = part["executableCode"]
+            if not isinstance(code, dict):
+                raise SSEParseError("Gemini executableCode must be an object")
+            call_id = _optional_id(
+                code.get("id"),
+                source="Gemini executableCode id",
+            )
+            language = _required_text(
+                code.get("language"),
+                source="Gemini executableCode language",
+            )
+            source_code = _required_text(
+                code.get("code"),
+                source="Gemini executableCode code",
+            )
+            if call_id is None:
+                result = (
+                    code_results_without_id[code_result_index]
+                    if code_result_index < len(code_results_without_id)
+                    else None
+                )
+                code_result_index += 1
+            else:
+                result = code_results.pop(call_id, None)
+            outcome = result.get("outcome") if result else None
+            events.append(
+                {
+                    "tool_name": "code_execution",
+                    "parameters": {
+                        "language": language,
+                        "code": source_code,
+                    },
+                    "call_id": call_id,
+                    "execution_scope": "provider",
+                    "provider_item_type": "executableCode",
+                    "outcome_status": (
+                        "success"
+                        if outcome == "OUTCOME_OK"
+                        else "error"
+                        if outcome
+                        in (
+                            "OUTCOME_FAILED",
+                            "OUTCOME_DEADLINE_EXCEEDED",
+                        )
+                        else "pending"
+                    ),
+                    "server_result": result.get("output") if result else None,
+                    "server_result_type": "codeExecutionResult",
+                }
+            )
+        elif "toolCall" in part:
+            call = part["toolCall"]
+            if not isinstance(call, dict):
+                raise SSEParseError("Gemini toolCall must be an object")
+            call_id = _optional_id(
+                call.get("id"),
+                source="Gemini toolCall id",
+            )
+            if call_id is None:
+                result = (
+                    tool_results_without_id[tool_result_index]
+                    if tool_result_index < len(tool_results_without_id)
+                    else None
+                )
+                tool_result_index += 1
+            else:
+                result = tool_results.pop(call_id, None)
+            result_failed = bool(
+                result
+                and (
+                    result.get("error")
+                    or result.get("status") in ("ERROR", "FAILED", "CANCELLED")
+                )
+            )
+            events.append(
+                {
+                    "tool_name": _gemini_tool_type(
+                        call,
+                        source="Gemini toolCall",
+                    ),
+                    "parameters": _gemini_tool_parameters(call),
+                    "call_id": call_id,
+                    "execution_scope": "provider",
+                    "provider_item_type": "toolCall",
+                    "outcome_status": (
+                        "error" if result_failed else "success" if result else "pending"
+                    ),
+                    "server_result": result,
+                    "server_result_type": "toolResponse",
+                }
+            )
+    if (
+        code_results
+        or tool_results
+        or code_result_index < len(code_results_without_id)
+        or tool_result_index < len(tool_results_without_id)
+    ):
+        raise SSEParseError("Gemini response contains an unpaired server tool result")
+    return events
 
 
 class GeminiProvider(Provider):
@@ -184,7 +354,7 @@ class GeminiProvider(Provider):
     def is_streaming(self, path: str, body: dict | None) -> bool:
         # Gemini streams via the :streamGenerateContent endpoint (optionally
         # with ?alt=sse), not a request-body flag.
-        return "streamGenerateContent" in path
+        return urlparse(path).path.endswith(":streamGenerateContent")
 
     def estimate_turn_number(self, body: dict | None) -> int:
         if not isinstance(body, dict):
@@ -201,177 +371,12 @@ class GeminiProvider(Provider):
         path: str | None = None,
     ) -> list[dict]:
         events: list[dict] = []
-        parts = _gemini_parts(resp_body, source="Gemini response")
-        code_results: dict[str | None, dict] = {}
-        tool_results: dict[str | None, dict] = {}
-        code_results_without_id: list[dict] = []
-        tool_results_without_id: list[dict] = []
-        for part in parts:
-            if "codeExecutionResult" in part:
-                result = part["codeExecutionResult"]
-                if not isinstance(result, dict):
-                    raise SSEParseError("Gemini codeExecutionResult must be an object")
-                result_id = _optional_id(
-                    result.get("id"),
-                    source="Gemini codeExecutionResult id",
-                )
-                if result_id is None:
-                    code_results_without_id.append(result)
-                elif result_id in code_results:
-                    raise SSEParseError(
-                        f"duplicate Gemini code result id {result_id!r}"
-                    )
-                else:
-                    code_results[result_id] = result
-            elif "toolResponse" in part:
-                result = part["toolResponse"]
-                if not isinstance(result, dict):
-                    raise SSEParseError("Gemini toolResponse must be an object")
-                result_id = _optional_id(
-                    result.get("id"),
-                    source="Gemini toolResponse id",
-                )
-                if result_id is None:
-                    tool_results_without_id.append(result)
-                elif result_id in tool_results:
-                    raise SSEParseError(
-                        f"duplicate Gemini tool response id {result_id!r}"
-                    )
-                else:
-                    tool_results[result_id] = result
-
-        code_result_index = 0
-        tool_result_index = 0
-        for part in parts:
-            if "functionCall" in part:
-                fc = part["functionCall"]
-                if not isinstance(fc, dict):
-                    raise SSEParseError("Gemini functionCall must be an object")
-                name = _required_text(
-                    fc.get("name"),
-                    source="Gemini functionCall name",
-                )
-                args = fc.get("args", {})
-                if not isinstance(args, dict):
-                    raise SSEParseError("Gemini functionCall args must be an object")
-                events.append(
-                    {
-                        "tool_name": name,
-                        "parameters": args,
-                        # Gemini 3 emits an id for correlated function calls;
-                        # older responses may omit it. Never fabricate the
-                        # universal-schema correlation identifier.
-                        "call_id": _optional_id(
-                            fc.get("id"),
-                            source="Gemini functionCall id",
-                        ),
-                    }
-                )
-            elif "executableCode" in part:
-                code = part["executableCode"]
-                if not isinstance(code, dict):
-                    raise SSEParseError("Gemini executableCode must be an object")
-                call_id = _optional_id(
-                    code.get("id"),
-                    source="Gemini executableCode id",
-                )
-                language = _required_text(
-                    code.get("language"),
-                    source="Gemini executableCode language",
-                )
-                source_code = _required_text(
-                    code.get("code"),
-                    source="Gemini executableCode code",
-                )
-                if call_id is None:
-                    result = (
-                        code_results_without_id[code_result_index]
-                        if code_result_index < len(code_results_without_id)
-                        else None
-                    )
-                    code_result_index += 1
-                else:
-                    result = code_results.pop(call_id, None)
-                outcome = result.get("outcome") if result else None
-                events.append(
-                    {
-                        "tool_name": "code_execution",
-                        "parameters": {
-                            "language": language,
-                            "code": source_code,
-                        },
-                        "call_id": call_id,
-                        "execution_scope": "provider",
-                        "provider_item_type": "executableCode",
-                        "outcome_status": (
-                            "success"
-                            if outcome == "OUTCOME_OK"
-                            else "error"
-                            if outcome
-                            in (
-                                "OUTCOME_FAILED",
-                                "OUTCOME_DEADLINE_EXCEEDED",
-                            )
-                            else "pending"
-                        ),
-                        "server_result": result.get("output") if result else None,
-                        "server_result_type": "codeExecutionResult",
-                    }
-                )
-            elif "toolCall" in part:
-                call = part["toolCall"]
-                if not isinstance(call, dict):
-                    raise SSEParseError("Gemini toolCall must be an object")
-                call_id = _optional_id(
-                    call.get("id"),
-                    source="Gemini toolCall id",
-                )
-                if call_id is None:
-                    result = (
-                        tool_results_without_id[tool_result_index]
-                        if tool_result_index < len(tool_results_without_id)
-                        else None
-                    )
-                    tool_result_index += 1
-                else:
-                    result = tool_results.pop(call_id, None)
-                result_failed = bool(
-                    result
-                    and (
-                        result.get("error")
-                        or result.get("status") in ("ERROR", "FAILED", "CANCELLED")
-                    )
-                )
-                events.append(
-                    {
-                        "tool_name": _gemini_tool_type(
-                            call,
-                            source="Gemini toolCall",
-                        ),
-                        "parameters": _gemini_tool_parameters(call),
-                        "call_id": call_id,
-                        "execution_scope": "provider",
-                        "provider_item_type": "toolCall",
-                        "outcome_status": (
-                            "error"
-                            if result_failed
-                            else "success"
-                            if result
-                            else "pending"
-                        ),
-                        "server_result": result,
-                        "server_result_type": "toolResponse",
-                    }
-                )
-        if (
-            code_results
-            or tool_results
-            or code_result_index < len(code_results_without_id)
-            or tool_result_index < len(tool_results_without_id)
-        ):
-            raise SSEParseError(
-                "Gemini response contains an unpaired server tool result"
-            )
+        for index, candidate in _candidates(resp_body, "Gemini response"):
+            parts = _candidate_parts(candidate, f"Gemini candidate {index}")
+            for call in _candidate_tool_calls(parts):
+                if "index" in candidate or len(resp_body["candidates"]) > 1:
+                    call["candidate_index"] = index
+                events.append(call)
         return events
 
     def extract_tool_results(self, req_body: dict) -> list[dict]:
@@ -508,7 +513,7 @@ class GeminiProvider(Provider):
     def extract_usage(self, resp_body: dict) -> dict:
         usage = resp_body.get("usageMetadata", {})
         return {
-            "tokens_in": _usage_count(usage, "promptTokenCount"),
+            **_optional_usage_counts(usage, {"promptTokenCount": "tokens_in"}),
             **_optional_usage_counts(
                 usage,
                 {
@@ -518,9 +523,8 @@ class GeminiProvider(Provider):
                 },
             ),
             # Thinking tokens are billed as output but counted separately.
-            "tokens_out": (
-                _usage_count(usage, "candidatesTokenCount")
-                + _usage_count(usage, "thoughtsTokenCount")
+            **_total_usage_count(
+                usage, "tokens_out", "candidatesTokenCount", "thoughtsTokenCount"
             ),
         }
 
@@ -529,11 +533,12 @@ class GeminiProvider(Provider):
         raw_bytes: bytes,
         *,
         path: str | None = None,
+        require_terminal: bool = False,
     ) -> dict:
-        return _reassemble_gemini_sse(raw_bytes)
+        return _reassemble_gemini_sse(raw_bytes, require_terminal=require_terminal)
 
 
-def _reassemble_gemini_sse(raw: bytes) -> dict:
+def _reassemble_gemini_sse(raw: bytes, *, require_terminal: bool = False) -> dict:
     """Reassemble Gemini streaming response bytes into a final response dict."""
     try:
         text = raw.decode("utf-8-sig").strip()
@@ -567,61 +572,79 @@ def _reassemble_gemini_sse(raw: bytes) -> dict:
     if not chunks:
         raise SSEParseError("Gemini streaming response contained no JSON events")
 
-    # Merge parts across chunks: text parts concatenate into one, while
-    # functionCall (and any other non-text) parts are kept as-is so that
-    # streamed tool calls still show up in the reassembled response.
-    text_fragments: list[str] = []
-    other_parts: list[dict] = []
-    seen_correlated_parts: dict[tuple[str, str], dict] = {}
+    by_index: dict[int, list[dict]] = {}
+    usage = {}
+    blocked = False
     for chunk_index, chunk in enumerate(chunks):
-        for part in _gemini_parts(
-            chunk,
-            source=f"Gemini stream chunk {chunk_index}",
+        if "error" in chunk:
+            raise SSEParseError("Gemini stream reported an error")
+        for index, candidate in _candidates(
+            chunk, f"Gemini stream chunk {chunk_index}"
         ):
-            if "text" in part:
-                text = part["text"]
-                if not isinstance(text, str):
-                    raise SSEParseError("Gemini text part must be a string")
-                text_fragments.append(text)
-                continue
+            by_index.setdefault(index, []).append(candidate)
+        if "usageMetadata" in chunk:
+            usage = chunk["usageMetadata"]
+            if not isinstance(usage, dict):
+                raise SSEParseError("Gemini usageMetadata must be an object")
+        feedback = chunk.get("promptFeedback")
+        if isinstance(feedback, dict) and feedback.get("blockReason"):
+            blocked = True
+    if require_terminal and not by_index and not blocked:
+        raise SSEParseError("Gemini stream ended without a final candidate disposition")
+    return {
+        "candidates": [
+            _merge_candidate(index, by_index[index], require_terminal=require_terminal)
+            for index in sorted(by_index)
+        ],
+        "usageMetadata": usage,
+    }
 
-            payload_field = next(iter(set(part) & _GEMINI_PART_FIELDS))
-            payload = part[payload_field]
-            correlated_id = payload.get("id") if isinstance(payload, dict) else None
-            if isinstance(correlated_id, str) and correlated_id:
-                key = (payload_field, correlated_id)
-                earlier = seen_correlated_parts.get(key)
-                if earlier is not None:
-                    if earlier != part:
+
+def _merge_candidate(
+    index: int, fragments: list[dict], *, require_terminal: bool
+) -> dict:
+    parts: list[dict] = []
+    text_fragments: list[str] = []
+    seen: dict[tuple[str, str], dict] = {}
+    finish_reason = None
+    for fragment in fragments:
+        reason = fragment.get("finishReason")
+        if reason is not None:
+            if not isinstance(reason, str) or (
+                finish_reason and finish_reason != reason
+            ):
+                raise SSEParseError(
+                    "Gemini stream contradicted a candidate finish reason"
+                )
+            finish_reason = reason
+        for part in _candidate_parts(fragment, f"Gemini candidate {index}"):
+            if "text" in part:
+                if not isinstance(part["text"], str):
+                    raise SSEParseError("Gemini text part must be a string")
+                text_fragments.append(part["text"])
+                continue
+            field = next(iter(set(part) & _GEMINI_PART_FIELDS))
+            payload = part[field]
+            call_id = payload.get("id") if isinstance(payload, dict) else None
+            if isinstance(call_id, str) and call_id:
+                key = (field, call_id)
+                if key in seen:
+                    if seen[key] != part:
                         raise SSEParseError(
                             "Gemini stream contradicted a correlated tool part"
                         )
                     continue
-                seen_correlated_parts[key] = part
-            other_parts.append(part)
-
-    parts: list[dict] = []
-    all_text = "".join(text_fragments)
-    if all_text:
-        parts.append({"text": all_text})
-    parts.extend(other_parts)
-
-    last = chunks[-1]
-    usage = last.get("usageMetadata", {})
-    if not isinstance(usage, dict):
-        raise SSEParseError("Gemini usageMetadata must be an object")
-    result: dict[str, Any] = {
-        "candidates": [],
-        "usageMetadata": usage,
+                seen[key] = part
+            if text_fragments:
+                parts.append({"text": "".join(text_fragments)})
+                text_fragments.clear()
+            parts.append(part)
+    if text_fragments:
+        parts.append({"text": "".join(text_fragments)})
+    if require_terminal and finish_reason in (None, "", "FINISH_REASON_UNSPECIFIED"):
+        raise SSEParseError("Gemini stream ended without a final candidate disposition")
+    return {
+        "index": index,
+        "content": {"parts": parts, "role": "model"},
+        "finishReason": finish_reason,
     }
-    if parts:
-        finish_reason = None
-        if last.get("candidates"):
-            finish_reason = last["candidates"][0].get("finishReason")
-        result["candidates"] = [
-            {
-                "content": {"parts": parts, "role": "model"},
-                "finishReason": finish_reason,
-            }
-        ]
-    return result

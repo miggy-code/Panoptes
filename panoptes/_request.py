@@ -18,7 +18,7 @@ from urllib.parse import unquote_plus, urlparse
 
 import panoptes.providers as _providers
 from panoptes._forward import UpstreamTarget
-from panoptes.hooks import Upstream
+from panoptes.hooks import QUERY_CREDENTIAL_PARAMS, Upstream
 from panoptes.providers.base import _strict_json_loads
 
 _PROVIDER_ENV: dict[str, str] = {
@@ -161,16 +161,11 @@ def parse_upstream_url(url: str, default_scheme: str = "https") -> UpstreamTarge
     return UpstreamTarget(scheme, host, port)
 
 
-def strip_query_credentials(
-    path: str,
-    names: frozenset[str] = frozenset({"key"}),
-    *,
-    fold: bool = False,
-) -> tuple[str, tuple[str, ...]]:
+def strip_query_credentials(path: str) -> tuple[str, tuple[str, ...]]:
     """Remove every credential query parameter, returning the path and values.
 
-    ``names`` are matched after percent-decoding, case-insensitively when
-    ``fold`` is set. Other parameters keep their original encoding and order.
+    Credential names are matched case-insensitively after percent-decoding.
+    Other parameters keep their original encoding and order.
     """
     base, sep, query = path.partition("?")
     if not sep:
@@ -181,7 +176,7 @@ def strip_query_credentials(
     for part in query.split("&"):
         name, _, value = part.partition("=")
         decoded = unquote_plus(name)
-        if (decoded.lower() if fold else decoded) in names:
+        if decoded.lower() in QUERY_CREDENTIAL_PARAMS:
             values.append(unquote_plus(value))
         else:
             kept.append(part)

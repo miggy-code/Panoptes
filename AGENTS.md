@@ -29,9 +29,11 @@ adapter → normalize → SQLite → read API / CLI
 | `panoptes/_events.py` | Private: converts an exchange into audit events |
 | `panoptes/hooks.py` | Public hook types; imports no HTTP client |
 | `panoptes/_server.py` | Bounded threaded HTTP server for the proxy and Hermes ingest |
+| `panoptes/_message_hash.py` | Private: message hashes that the proxy and the Hermes plugin share. The installer copies it beside `hermes_hooks.py`, so it imports only the standard library |
 | `panoptes/_json.py` | Strict JSON decoding (rejects duplicate keys) for all input boundaries |
 | `panoptes/pricing.py` | Versioned rate tables; cost is an annotation |
 | `panoptes/providers/` | Strict provider request, response, and stream parsers |
+| `panoptes/providers/_openai_chat.py`, `_openai_responses.py` | Private: the OpenAI Chat Completions and Responses parsers that `openai.py` uses |
 | `panoptes/otel.py` | Optional read-only OpenTelemetry export |
 | `panoptes/cli.py` | All `panoptes` commands |
 | `panoptes/hermes_plugin.py` | Hermes lifecycle hooks |

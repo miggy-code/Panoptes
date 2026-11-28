@@ -52,6 +52,10 @@ log = AuditDB.open_readonly("~/.panoptes/audit.db")   # reads, changes nothing
   names its own events `<namespace>.<name>` (lower-case, for example
   `acme.allow`; at most 128 characters). Custom types get no derived
   `data_accessed` tags.
+- **Gemini alternatives.** A `tool_call` carries `action.candidate_index` when
+  a candidate has an index or the response contains several candidates. For
+  candidates without a wire index, the adapter uses their position in the
+  candidate list. Call and result pairing stays within that candidate.
 - **Request capture.** A proxied `model_request` event's `action` carries
   `messages_count`, `declared_tools` (the names of the tools the request
   declares), `system_prompt_sha256` and `history_sha256`. The hashes are SHA-256
@@ -59,6 +63,10 @@ log = AuditDB.open_readonly("~/.panoptes/audit.db")   # reads, changes nothing
   conversation turn before the newest, so two requests that continue one history
   share `history_sha256`. No prompt text is stored in these fields. A field is
   absent when there is nothing to hash. (`raw_request` is separate and unchanged.)
+  A request to `/v1/chat/completions` with at most 1,024 messages also carries
+  `message_hashes`: the first 16 hex digits of the SHA-256 of each message
+  except system and developer messages. The Hermes plugin hashes its messages
+  the same way, so the two adapters can join records.
 - **`attributes`** is an open JSON object, at most 64 KiB serialized, redacted
   like `context` (secret-shaped keys and values). An empty object is stored as
   absent.
@@ -110,6 +118,7 @@ All read methods work on both `AuditDB(...)` and `AuditDB.open_readonly(...)`.
 | `aggregate(group_by, metrics, ...)` | grouped counts, token and cost totals |
 | `list_sessions(agent_type=None, limit=50)` | sessions by latest activity |
 | `get_evidence_chain(event_id)` | the surrounding exchange of one event |
+| `unfinished_exchanges(*, before, limit=100)` | `{"matching_count": n, "events": [...]}`: the newest `limit` of `n` request events with no response record |
 | `get_stats()` | totals and the file's schema version |
 
 **Filters**, shared by `query`, `iter_events` and `aggregate`: `agent_type`,
@@ -130,6 +139,16 @@ during iteration always sorts after the cursor, so it is included. In
 timestamp the cursor has already passed is **skipped**, and one inserted at or
 after the cursor is included. Iterate by `"rowid"` to read a log that is still
 being written.
+
+**`unfinished_exchanges`** joins events by `attributes.exchange_id`. It
+matches a `model_request` written before `before` (ISO8601) when no
+`model_response` has the same exchange id. A failure record counts as a
+response. A request blocked before forwarding (a hook rejection or error) is
+finished and never matches. Events without an exchange id, including rows
+written before v5, never match. The result does not say why an exchange is
+unfinished: a crash, a stop past its grace period, a failed write, or an
+exchange that is still running all look the same. It reads in one pass and
+needs no index, so it also works on a read-only open.
 
 **Event dicts** from reads have the shape above plus `raw_request` and
 `raw_response`. For rows an older schema wrote, `correlation_id` is `None` and

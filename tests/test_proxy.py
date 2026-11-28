@@ -37,10 +37,7 @@ from panoptes.providers.anthropic import (
     _reassemble_anthropic_sse,
 )
 from panoptes.providers.base import SSEParseError, _parse_sse_events
-from panoptes.providers.openai import (
-    OpenAIProvider,
-    _reassemble_openai_sse,
-)
+from panoptes.providers.openai import OpenAIProvider
 from panoptes.proxy import (
     AuditEventWriter,
     AuditWriteError,
@@ -1027,7 +1024,7 @@ def test_sse_parsing_openai_text():
         f"Expected 4 parsed chunks (ignoring [DONE]), got {len(events)}"
     )
 
-    result = _reassemble_openai_sse(events)
+    result = OpenAIProvider().reassemble_sse(sse, path="/v1/chat/completions")
     assert result["id"] == "chatcmpl-x"
     assert result["model"] == "gpt-4"
     assert len(result["choices"]) == 1
@@ -1048,8 +1045,7 @@ def test_sse_parsing_openai_tool_calls():
         ]
     )
 
-    events = _parse_sse_events(sse)
-    result = _reassemble_openai_sse(events)
+    result = OpenAIProvider().reassemble_sse(sse, path="/v1/chat/completions")
 
     assert len(result["choices"]) == 1
     msg = result["choices"][0]["message"]
@@ -1355,17 +1351,20 @@ def test_buffered_proxy_rejects_duplicate_response_keys_before_delivery(
     assert recorded["context"]["capture"]["response_delivered"] is False
 
 
-def test_audit_writer_raises_when_batch_and_fallback_cannot_persist_all_events():
-    class _FailingDB:
+def test_a_failed_atomic_batch_is_not_retried_event_by_event():
+    class _FailingBatchDB:
+        single_inserts = 0
+
         def insert_events(self, events):
             raise OSError("batch unavailable")
 
         def insert_event(self, event):
-            raise OSError("single insert unavailable")
+            self.single_inserts += 1
 
-    writer = AuditEventWriter(_FailingDB())
-    with pytest.raises(AuditWriteError, match="Failed to persist"):
-        writer.write([{"event_id": "one"}, {"event_id": "two"}])
+    db = _FailingBatchDB()
+    with pytest.raises(AuditWriteError, match="batch of 2") as raised:
+        AuditEventWriter(db).write([{"event_id": "one"}, {"event_id": "two"}])
+    assert raised.value.persisted == frozenset() and db.single_inserts == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1668,3 +1667,26 @@ def test_response_events_that_fail_to_build_leave_an_incomplete_record(
     assert recorded["outcome"]["status"] == "error"
     assert "Response event construction failed" in recorded["outcome"]["summary"]
     assert recorded["context"]["capture"]["inspection_status"] == "incomplete"
+
+
+@pytest.mark.parametrize("hooked", [False, True], ids=["observed", "hooked"])
+def test_a_parser_that_breaks_leaves_an_incomplete_record(
+    proxy, upstream, monkeypatch, hooked
+):
+    def broken_reassembly(self, raw, *, path=None, require_terminal=False):
+        raise RuntimeError("stream reassembly exploded")
+
+    monkeypatch.setattr(AnthropicProvider, "reassemble_sse", broken_reassembly)
+    upstream.mode = "stream"
+    running = proxy(_CountingHooks() if hooked else None)
+
+    response = httpx.post(
+        f"{running.url}/v1/messages",
+        json=dict(ANTHROPIC_BODY, stream=True),
+        timeout=10,
+    )
+
+    assert response.status_code == 200  # already relayed
+    [recorded] = running.recorded("model_response")
+    assert recorded["context"]["capture"]["inspection_status"] == "incomplete"
+    assert "stream reassembly exploded" in recorded["outcome"]["summary"]

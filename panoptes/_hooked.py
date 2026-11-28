@@ -17,12 +17,10 @@ from collections.abc import Mapping
 from enum import Enum, auto
 from typing import TYPE_CHECKING
 
-from panoptes._events import AuditWriteError, provider_reported_usage
+from panoptes._events import AuditWriteError, ResponseUsage
 from panoptes._exchange import send_json
 from panoptes._forward import Outbound, default_outbound_headers
-from panoptes._request import strip_query_credentials
 from panoptes.hooks import (
-    QUERY_CREDENTIAL_PARAMS,
     STATIC_HOP_BY_HOP,
     Exchange,
     Identity,
@@ -130,11 +128,6 @@ class HookedLifecycle:
         self.drain_seconds = drain_seconds
         self._run: _HookRun | None = None
 
-    def split_query_credentials(self, raw_path: str) -> tuple[str, tuple[str, ...]]:
-        # Routing and every record use the stripped path. What is forwarded is
-        # the hook's choice (Exchange.drop_query_credentials()).
-        return strip_query_credentials(raw_path, QUERY_CREDENTIAL_PARAMS, fold=True)
-
     def admit(self, ex: ProxyExchange) -> Outbound | None:
         exchange = self._new_exchange(ex)
         run = _HookRun(
@@ -190,41 +183,18 @@ class HookedLifecycle:
     def note_response(
         self,
         ex: ProxyExchange,
-        events: list[dict],
-        body: dict | None,
+        recorded: list[dict],
+        usage: ResponseUsage,
         *,
-        status: int,
-        read_in_full: bool,
-        inspected: bool,
+        complete: bool,
     ) -> None:
         """Keep what ``after_exchange`` reports about the response."""
         run = self._entered()
         report = ex.report
-        run.complete = bool(
-            report.answered and not report.upstream_error and read_in_full and inspected
-        )
-        run.response_events = copy.deepcopy(events)
-        # The provider's own word only: nothing for an error reply, a missing
-        # response, or a body that carried no usage object.
-        ok = (
-            report.upstream_status is not None
-            and report.upstream_status < 400
-            and not report.upstream_error
-        )
-        if ok and provider_reported_usage(body):
-            for event in events:
-                if event.get("event_type") == "model_response":
-                    run.usage = {
-                        key: value
-                        for key, value in (event.get("cost") or {}).items()
-                        if key not in ("estimated_usd", "pricing_version")
-                        and value is not None
-                    }
-                    break
-        if report.upstream_status is not None:
-            run.cost_micros = ex.config.writer.estimate_cost_micros(
-                ex.context, status, body
-            )
+        run.complete = bool(report.answered and not report.upstream_error and complete)
+        run.response_events = copy.deepcopy(recorded)
+        run.usage = dict(usage.counts)
+        run.cost_micros = usage.micros
 
     def finish(self, ex: ProxyExchange) -> None:
         """Settle the exchange and call ``after_exchange`` exactly once."""

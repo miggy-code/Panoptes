@@ -13,7 +13,7 @@ from .base import (
     _parse_sse_events,
     _route_matches,
     _strict_json_loads,
-    _usage_count,
+    _total_usage_count,
 )
 
 _ROUTES = (
@@ -304,10 +304,8 @@ class AnthropicProvider(Provider):
         # input_tokens excludes cached context; count every input token the
         # model processed, or cache-heavy agents record a tiny fraction.
         return {
-            "tokens_in": sum(
-                _usage_count(usage, field) for field in _INPUT_USAGE_FIELDS
-            ),
-            "tokens_out": _usage_count(usage, "output_tokens"),
+            **_total_usage_count(usage, "tokens_in", *_INPUT_USAGE_FIELDS),
+            **_optional_usage_counts(usage, {"output_tokens": "tokens_out"}),
             **_optional_usage_counts(
                 usage,
                 {
@@ -341,11 +339,15 @@ class AnthropicProvider(Provider):
         raw_bytes: bytes,
         *,
         path: str | None = None,
+        require_terminal: bool = False,
     ) -> dict:
         events = _parse_sse_events(raw_bytes)
         if not events:
             raise SSEParseError("Anthropic SSE response contained no JSON data events")
-        return _reassemble_anthropic_sse(events)
+        result = _reassemble_anthropic_sse(events)
+        if require_terminal:
+            _require_complete_message(events)
+        return result
 
 
 def _split_is_malformed(usage: Any) -> bool:
@@ -366,6 +368,132 @@ def _split_is_malformed(usage: Any) -> bool:
     )
 
 
+def _require_complete_message(events: list[dict]) -> None:
+    # Pings can surround or interrupt a message.
+    kinds = [event.get("type") for event in events if event.get("type") != "ping"]
+    if not kinds or kinds[-1] != "message_stop":
+        raise SSEParseError("Anthropic stream ended before message_stop")
+    if (
+        kinds[0] != "message_start"
+        or kinds.count("message_start") != 1
+        or kinds.count("message_stop") != 1
+    ):
+        raise SSEParseError(
+            "Anthropic stream must contain exactly one complete message"
+        )
+
+
+def _merge_usage(message: dict, usage: Any, event_type: str) -> None:
+    if not isinstance(usage, dict):
+        raise SSEParseError(f"{event_type} usage must be an object")
+    message["usage"].update({key: usage[key] for key in _USAGE_FIELDS if key in usage})
+
+
+def _start_block(event: dict, index: int) -> dict:
+    block = event.get("content_block", {})
+    if not isinstance(block, dict):
+        raise SSEParseError("content_block_start is missing a content block")
+    block_type = block.get("type")
+    if not isinstance(block_type, str) or not block_type:
+        raise SSEParseError("Anthropic content block is missing a type")
+    cb: dict[str, Any] = {"type": block_type}
+    if block_type == "text":
+        text = block.get("text", "")
+        if not isinstance(text, str):
+            raise SSEParseError("Anthropic text block must contain text")
+        cb["text"] = text
+    elif block_type == "thinking":
+        thinking = block.get("thinking", "")
+        signature = block.get("signature", "")
+        if not isinstance(thinking, str) or not isinstance(signature, str):
+            raise SSEParseError("Anthropic thinking fields must be strings")
+        cb["thinking"] = thinking
+        cb["signature"] = signature
+    elif block_type == "redacted_thinking":
+        cb["data"] = block.get("data", "")
+    elif block_type in ("tool_use", "server_tool_use"):
+        cb["id"] = _required_string(
+            block.get("id"),
+            source=f"Anthropic {block_type} id",
+        )
+        cb["name"] = _required_string(
+            block.get("name"),
+            source=f"Anthropic {block_type} name",
+        )
+        initial_input = block.get("input", {})
+        if not isinstance(initial_input, dict):
+            raise SSEParseError(
+                f"{block_type} input at index {index} must be a JSON object"
+            )
+        cb["input"] = dict(initial_input)
+        cb["_fragments"] = []
+    elif block_type in _SERVER_RESULT_TYPES:
+        cb = dict(block)
+        _required_string(
+            cb.get("tool_use_id"),
+            source=f"Anthropic {block_type} tool_use_id",
+        )
+        if "is_error" in cb and not isinstance(cb["is_error"], bool):
+            raise SSEParseError(f"Anthropic {block_type} is_error must be a boolean")
+    else:
+        raise SSEParseError(f"unsupported Anthropic content block type: {block_type!r}")
+    return cb
+
+
+# Each text delta appends to the same named field on its owning block.
+_TEXT_DELTAS = {
+    "text_delta": ("text", "text"),
+    "thinking_delta": ("thinking", "thinking"),
+    "signature_delta": ("thinking", "signature"),
+}
+
+
+def _apply_delta(block: dict, delta: Any, index: int) -> None:
+    if not isinstance(delta, dict):
+        raise SSEParseError("content_block_delta is missing a delta object")
+    kind = delta.get("type")
+    spec = _TEXT_DELTAS.get(kind) if isinstance(kind, str) else None
+    if spec and block["type"] == spec[0]:
+        field = spec[1]
+        value = delta.get(field, "")
+        if not isinstance(value, str):
+            raise SSEParseError(f"{kind} {field} must be a string")
+        block[field] += value
+    elif kind == "input_json_delta" and block["type"] in (
+        "tool_use",
+        "server_tool_use",
+    ):
+        fragment = delta.get("partial_json", "")
+        if not isinstance(fragment, str):
+            raise SSEParseError("input_json_delta partial_json must be a string")
+        block["_fragments"].append(fragment)
+    else:
+        raise SSEParseError(
+            f"delta type {kind!r} is inconsistent with content block {index}"
+        )
+
+
+def _finish_block(block: dict, index: int) -> None:
+    if block["type"] not in ("tool_use", "server_tool_use"):
+        return
+    full_json = "".join(block.pop("_fragments"))
+    try:
+        decoded = _strict_json_loads(full_json) if full_json else {}
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise SSEParseError(
+            f"tool input at index {index} is incomplete or invalid JSON"
+        ) from exc
+    if not isinstance(decoded, dict):
+        raise SSEParseError(f"tool input at index {index} must be a JSON object")
+    initial_input = block.get("input", {})
+    if initial_input and decoded and initial_input != decoded:
+        raise SSEParseError(
+            f"tool_use input at index {index} contradicted its start event"
+        )
+    if decoded:
+        block["input"] = decoded
+
+
 def _reassemble_anthropic_sse(events: list[dict]) -> dict:
     """Reassemble Anthropic SSE event list into a final message dict."""
     message: dict[str, Any] = {
@@ -376,7 +504,7 @@ def _reassemble_anthropic_sse(events: list[dict]) -> dict:
         "content": [],
         "stop_reason": None,
         "stop_sequence": None,
-        "usage": {"input_tokens": 0, "output_tokens": 0},
+        "usage": {},
     }
     content_blocks: dict[int, dict] = {}
     stopped_blocks: set[int] = set()
@@ -391,71 +519,12 @@ def _reassemble_anthropic_sse(events: list[dict]) -> dict:
             message["id"] = msg.get("id")
             message["model"] = msg.get("model")
             message["stop_reason"] = msg.get("stop_reason")
-            usage = msg.get("usage", {})
-            if not isinstance(usage, dict):
-                raise SSEParseError("message_start usage must be an object")
-            for field in _USAGE_FIELDS:
-                if field in usage:
-                    message["usage"][field] = usage[field]
-
+            _merge_usage(message, msg.get("usage", {}), ev_type)
         elif ev_type == "content_block_start":
             index = _anthropic_index(ev)
             if index in content_blocks:
                 raise SSEParseError(f"duplicate content_block_start for index {index}")
-            block = ev.get("content_block", {})
-            if not isinstance(block, dict):
-                raise SSEParseError("content_block_start is missing a content block")
-            block_type = block.get("type")
-            if not isinstance(block_type, str) or not block_type:
-                raise SSEParseError("Anthropic content block is missing a type")
-            cb: dict[str, Any] = {"type": block_type}
-            if block_type == "text":
-                text = block.get("text", "")
-                if not isinstance(text, str):
-                    raise SSEParseError("Anthropic text block must contain text")
-                cb["text"] = text
-            elif block_type == "thinking":
-                thinking = block.get("thinking", "")
-                signature = block.get("signature", "")
-                if not isinstance(thinking, str) or not isinstance(signature, str):
-                    raise SSEParseError("Anthropic thinking fields must be strings")
-                cb["thinking"] = thinking
-                cb["signature"] = signature
-            elif block_type == "redacted_thinking":
-                cb["data"] = block.get("data", "")
-            elif block_type in ("tool_use", "server_tool_use"):
-                cb["id"] = _required_string(
-                    block.get("id"),
-                    source=f"Anthropic {block_type} id",
-                )
-                cb["name"] = _required_string(
-                    block.get("name"),
-                    source=f"Anthropic {block_type} name",
-                )
-                initial_input = block.get("input", {})
-                if not isinstance(initial_input, dict):
-                    raise SSEParseError(
-                        f"{block_type} input at index {index} must be a JSON object"
-                    )
-                cb["input"] = dict(initial_input)
-                cb["_fragments"] = []
-            elif block_type in _SERVER_RESULT_TYPES:
-                cb = dict(block)
-                cb["type"] = block_type
-                _required_string(
-                    cb.get("tool_use_id"),
-                    source=f"Anthropic {block_type} tool_use_id",
-                )
-                if "is_error" in cb and not isinstance(cb["is_error"], bool):
-                    raise SSEParseError(
-                        f"Anthropic {block_type} is_error must be a boolean"
-                    )
-            else:
-                raise SSEParseError(
-                    f"unsupported Anthropic content block type: {block_type!r}"
-                )
-            content_blocks[index] = cb
-
+            content_blocks[index] = _start_block(ev, index)
         elif ev_type == "content_block_delta":
             index = _anthropic_index(ev)
             delta = ev.get("delta", {})
@@ -467,37 +536,7 @@ def _reassemble_anthropic_sse(events: list[dict]) -> dict:
                 raise SSEParseError(
                     f"content_block_delta followed content_block_stop at index {index}"
                 )
-            if not isinstance(delta, dict):
-                raise SSEParseError("content_block_delta is missing a delta object")
-            cb = content_blocks[index]
-            dt = delta.get("type")
-            if dt == "text_delta" and cb.get("type") == "text":
-                text = delta.get("text", "")
-                if not isinstance(text, str):
-                    raise SSEParseError("text_delta text must be a string")
-                cb["text"] = cb.get("text", "") + text
-            elif dt == "thinking_delta" and cb.get("type") == "thinking":
-                thinking = delta.get("thinking", "")
-                if not isinstance(thinking, str):
-                    raise SSEParseError("thinking_delta thinking must be a string")
-                cb["thinking"] = cb.get("thinking", "") + thinking
-            elif dt == "signature_delta" and cb.get("type") == "thinking":
-                signature = delta.get("signature", "")
-                if not isinstance(signature, str):
-                    raise SSEParseError("signature_delta signature must be a string")
-                cb["signature"] = cb.get("signature", "") + signature
-            elif dt == "input_json_delta" and "_fragments" in cb:
-                fragment = delta.get("partial_json", "")
-                if not isinstance(fragment, str):
-                    raise SSEParseError(
-                        "input_json_delta partial_json must be a string"
-                    )
-                cb["_fragments"].append(fragment)
-            else:
-                raise SSEParseError(
-                    f"delta type {dt!r} is inconsistent with content block {index}"
-                )
-
+            _apply_delta(content_blocks[index], delta, index)
         elif ev_type == "content_block_stop":
             index = _anthropic_index(ev)
             if index not in content_blocks:
@@ -506,29 +545,8 @@ def _reassemble_anthropic_sse(events: list[dict]) -> dict:
                 )
             if index in stopped_blocks:
                 raise SSEParseError(f"duplicate content_block_stop for index {index}")
-            cb = content_blocks[index]
-            if "_fragments" in cb:
-                full_json = "".join(cb["_fragments"])
-                try:
-                    decoded = _strict_json_loads(full_json) if full_json else {}
-                except (json.JSONDecodeError, ValueError) as exc:
-                    raise SSEParseError(
-                        f"tool input at index {index} is incomplete or invalid JSON"
-                    ) from exc
-                if not isinstance(decoded, dict):
-                    raise SSEParseError(
-                        f"tool input at index {index} must be a JSON object"
-                    )
-                initial_input = cb.get("input", {})
-                if initial_input and decoded and initial_input != decoded:
-                    raise SSEParseError(
-                        f"tool_use input at index {index} contradicted its start event"
-                    )
-                if decoded:
-                    cb["input"] = decoded
-                del cb["_fragments"]
+            _finish_block(content_blocks[index], index)
             stopped_blocks.add(index)
-
         elif ev_type == "message_delta":
             delta = ev.get("delta", {})
             if not isinstance(delta, dict):
@@ -537,13 +555,7 @@ def _reassemble_anthropic_sse(events: list[dict]) -> dict:
                 message["stop_reason"] = delta["stop_reason"]
             if "stop_sequence" in delta:
                 message["stop_sequence"] = delta["stop_sequence"]
-            delta_usage = ev.get("usage", {})
-            if not isinstance(delta_usage, dict):
-                raise SSEParseError("message_delta usage must be an object")
-            # message_delta usage is cumulative and may revise any field.
-            for field in _USAGE_FIELDS:
-                if field in delta_usage:
-                    message["usage"][field] = delta_usage[field]
+            _merge_usage(message, ev.get("usage", {}), ev_type)
         elif ev_type in ("ping", "message_stop"):
             continue
         elif ev_type == "error":
@@ -558,37 +570,5 @@ def _reassemble_anthropic_sse(events: list[dict]) -> dict:
             + ", ".join(str(index) for index in incomplete)
         )
 
-    # Assemble content blocks in index order
-    assembled: list[dict] = []
-    for i in sorted(content_blocks.keys()):
-        cb = content_blocks[i]
-        if cb.get("type") == "text":
-            assembled.append({"type": "text", "text": cb.get("text", "")})
-        elif cb.get("type") == "thinking":
-            assembled.append(
-                {
-                    "type": "thinking",
-                    "thinking": cb.get("thinking", ""),
-                    "signature": cb.get("signature", ""),
-                }
-            )
-        elif cb.get("type") == "redacted_thinking":
-            assembled.append(
-                {
-                    "type": "redacted_thinking",
-                    "data": cb.get("data", ""),
-                }
-            )
-        elif cb.get("type") in ("tool_use", "server_tool_use"):
-            assembled.append(
-                {
-                    "type": cb["type"],
-                    "id": cb.get("id", ""),
-                    "name": cb.get("name", ""),
-                    "input": cb.get("input", {}),
-                }
-            )
-        elif cb.get("type") in _SERVER_RESULT_TYPES:
-            assembled.append(dict(cb))
-    message["content"] = assembled
+    message["content"] = [content_blocks[index] for index in sorted(content_blocks)]
     return message

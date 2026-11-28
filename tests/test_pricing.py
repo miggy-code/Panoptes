@@ -70,6 +70,7 @@ def test_unpriceable_responses_are_reported_as_unpriced(model, cost):
         {"version": ""},
         {"source": None},
         {"models": {}},
+        {"models": ["m"]},
         {
             "models": {
                 "m": {

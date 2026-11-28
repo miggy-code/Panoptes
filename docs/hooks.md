@@ -40,7 +40,7 @@ server.stop()                # stops accepting, finishes in-flight exchanges
   `pricing`, `disconnect_drain_seconds`, and `hook_slow_seconds`.
 
 `start_proxy(...)` is the command-line entry point. It **blocks** until it is
-interrupted. It takes `db_path` only and has no hook support.
+interrupted. It takes `db_path`, not `db`, and has no hook support.
 
 `panoptes.hooks` imports no HTTP client, so it loads without the `[proxy]`
 extra. With `hooks=None` (the default), no hook code runs and nothing extra is
@@ -111,12 +111,11 @@ it idempotent.
 A request that is malformed (not a strict JSON object, ambiguous framing,
 duplicate keys), oversized, or unroutable (no supported provider route) is
 answered with an error by Panoptes **before** `before_forward` is entered. The
-hook never sees it and no `after_exchange` follows. Panoptes records the refusal
-as an observation where it can, but a hook that keeps its own decision log will
-have no entry for these requests. That is fail-closed: nothing was forwarded.
-If your audit of model requests must account for every request, join your log
-against Panoptes' events on `exchange_id` rather than assuming one entry per
-request.
+hook never sees it and no `after_exchange` follows. Panoptes records no events
+for these requests, so neither Panoptes nor a hook's own decision log has an
+entry for them. That is fail-closed: nothing was forwarded. If your audit of
+model requests must account for every request, count the error replies the
+proxy sent instead of assuming one entry per request.
 
 ## `Exchange`
 
@@ -249,8 +248,8 @@ value either way.
 | `status` | the HTTP status Panoptes answered the client with (or would have, if the client had already gone), or `None` if none was produced |
 | `upstream_status` | the HTTP status **the provider itself** sent, or `None` if no response arrived (a rejection, a connect failure, a timeout before the response head). It differs from `status` whenever Panoptes replaced the reply: a `200` it could not safely read is answered `502`, but `upstream_status` is still `200` and the call was billed. `provider_error` and `produced_output` follow `upstream_status`, never `status` |
 | `complete` | a plain `bool`: `True` only if the whole upstream response was read and parsed, so `usage` is final. `False` whenever that is not known: a broken relay, a truncated audit capture, an upstream drop, no response. Never `None` |
-| `response_events` | the response events recorded (`model_response`, `tool_call`) as deep copies; empty if none |
-| `usage` | the token counts the provider reported in a successful reply (`tokens_in`, `tokens_out`, and cache/reasoning counts), leaving out any it did not report. `{}` whenever the provider reported none: an error reply, no response, a body without a usage object, or a response Panoptes could not read. Never zeros standing in for "unknown" |
+| `response_events` | deep copies of the response events (`model_response`, `tool_call`) that Panoptes stored for this exchange. A withheld or uninspectable reply is the failure record that was stored. An event whose write failed is left out, so the list never claims evidence that is not durable. Empty if nothing was stored |
+| `usage` | the token counts the provider reported in a successful reply (`tokens_in`, `tokens_out`, and cache/reasoning counts), leaving out any it did not report. It does not depend on whether the events were stored, and a reply that Panoptes withheld after reading it keeps its usage. `{}` whenever the provider reported none: an error reply, no response, a body without a usage object, or a response Panoptes could not read. Never zeros standing in for "unknown" |
 | `estimated_usd_micros` | the exact priced cost of the response in whole micro-dollars (an `int`), or `None` if unpriced: no rate table, an unknown model, or missing token counts. Panoptes never guesses a rate. `0` for a provider error (an error reply is not billed). Rounding is described in [api.md](api.md#pricing) |
 | `provider_error` | `True` if `upstream_status` is 4xx or 5xx. `False` when no response arrived; a Panoptes-made 502/504 is not a provider error |
 | `duration_ms` | proxy-measured wall time for the exchange |
@@ -273,6 +272,12 @@ a read timeout, a broken stream, a client that disconnects mid-stream, an
 upstream 5xx. The HTTP client does not report the first byte written, so
 Panoptes errs toward `True`, the safe direction for a caller that settles money.
 
+A complete capture can contain partial usage. The hook receives only the counts
+the provider reported. An absent or unreadable required count leaves the cost
+unpriced. An explicit zero is a reported count. A proxy-generated gateway
+error after a successful upstream status also leaves the cost unknown when
+Panoptes could not read usage.
+
 #### `produced_output`
 
 `True` if there is evidence the provider generated output for this request:
@@ -287,7 +292,7 @@ It exists because `complete` and `usage` can be unknown while output was
 produced (a stream that broke after the first token). A caller that settles
 money reads the four facts together:
 
-| `request_sent` | `produced_output` | usage known (`complete`) | Settle |
+| `request_sent` | `produced_output` | capture complete (`complete`) | Settle |
 |---|---|---|---|
 | `False` | – | – | release the reservation |
 | `True` | `False` | – | provider 4xx/5xx (`provider_error`): release; otherwise unknown: keep the reservation |
@@ -301,7 +306,7 @@ money reads the four facts together:
 | Value | Meaning |
 |---|---|
 | `"forwarded"` | the upstream answered (any status) and the response was relayed |
-| `"upstream_error"` | no usable upstream response: connect error, timeout, unsafe framing, or oversized body. Panoptes answered 502/504 |
+| `"upstream_error"` | no usable upstream response: connect error, timeout, unsafe framing, an oversized body, or a buffered reply that Panoptes withheld (ambiguous JSON or invalid audit events). Panoptes answered 502/504 |
 | `"rejected"` | `before_forward` returned `Reject` |
 | `"hook_error"` | `before_forward` raised or returned something invalid |
 | `"not_forwarded"` | `before_forward` accepted, but Panoptes then refused to forward for its own reasons (for example the durable record of the request could not be written) |

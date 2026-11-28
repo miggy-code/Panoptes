@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import stat
+import subprocess
+import sys
 
 import pytest
 
 import panoptes.install_hermes_plugin as installer
+from panoptes._message_hash import message_hashes
 
 
 def test_installer_writes_private_files_atomically(tmp_path, monkeypatch):
@@ -103,3 +107,33 @@ def test_installer_rejects_modern_entrypoint_symlink(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="symlink"):
         installer.install()
     assert target.read_text() == "unchanged"
+
+
+def test_installed_hooks_run_without_the_panoptes_package(tmp_path, monkeypatch):
+    """A sink-mode plugin loads with only the standard library available.
+
+    Its message hashes must match the proxy's, so the two records join.
+    """
+    plugin_dir = tmp_path / "plugins" / "panoptes"
+    monkeypatch.setattr(installer, "get_plugin_dir", lambda: plugin_dir)
+    assert installer.install()
+    messages = [
+        {"role": "system", "content": "rules"},
+        {"role": "user", "content": "hello"},
+    ]
+    script = (
+        "import json, sys\n"
+        f"sys.path.insert(0, {str(plugin_dir.parent)!r})\n"
+        "from panoptes.hermes_hooks import request_fingerprint\n"
+        "print(json.dumps(request_fingerprint(json.load(sys.stdin))))\n"
+    )
+    # -S drops site-packages, so the installed panoptes package is out of reach.
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", script],
+        input=json.dumps({"request_messages": messages}),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(result.stdout)["messages"] == message_hashes(messages)
+    assert len(message_hashes(messages)) == 1

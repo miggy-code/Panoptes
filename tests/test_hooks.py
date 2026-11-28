@@ -1139,3 +1139,314 @@ def test_reenter_and_repeated_settlement_do_not_repeat_hooks(
         assert len(hooks.before_calls) == len(hooks.after_calls) == 1
     finally:
         server.stop()
+
+
+def test_default_proxy_keeps_credentials_only_on_the_wire(make_proxy, upstream):
+    _, client, path = make_proxy(None)
+    target = "/v1/messages?%6bey=placeholder&extra=keep"
+    assert client.post(target, json=BODY).status_code == 200
+    assert upstream.requests[0]["path"] == target
+    request, _ = stored(path)
+    assert request["action"]["path"] == "/v1/messages?extra=keep"
+
+
+@pytest.mark.parametrize(
+    ("route", "payload", "stream"),
+    [
+        ("/v1/responses", b'data: {"type":"response.failed","response":{}}\n\n', True),
+        (
+            "/v1/chat/completions",
+            b'data: {"error":{"message":"failed"}}\n\ndata: [DONE]\n\n',
+            True,
+        ),
+        ("/v1/messages", b'data: {"type":"error","error":{}}\n\n', True),
+        (
+            "/v1beta/models/test:streamGenerateContent",
+            b'data: {"error":{"message":"failed"}}\n\n',
+            True,
+        ),
+        (
+            "/v1/responses",
+            b'data: {"type":"response.in_progress","response":{}}\n\n',
+            True,
+        ),
+        ("/v1/chat/completions", b'data: {"choices":[]}\n\n', True),
+        ("/v1/messages", b'data: {"type":"message_start","message":{}}\n\n', True),
+        (
+            "/v1beta/models/test:streamGenerateContent",
+            b'data: {"candidates":[{"index":0}]}\n\n',
+            True,
+        ),
+        ("/v1/messages", b"", False),
+    ],
+)
+def test_unfinished_reply_is_delivered_and_marked_incomplete(
+    make_proxy, upstream, route, payload, stream
+):
+    hooks = Recorder()
+    _, client, path = make_proxy(hooks)
+    upstream.mode = "raw"
+    upstream.raw = (200, [], payload)
+    assert client.post(route, json=dict(BODY, stream=stream)).content == payload
+    exchange = wait_after(hooks)
+    assert exchange.complete is False
+    assert exchange.usage == {}
+    assert stored(path)[-1]["context"]["capture"]["inspection_status"] == "incomplete"
+
+
+@pytest.mark.parametrize(
+    ("counts", "expected"),
+    [
+        ({"prompt_tokens": 17}, {"tokens_in": 17}),
+        ({"prompt_tokens": 17, "completion_tokens": -1}, {"tokens_in": 17}),
+        (
+            {"prompt_tokens": 17, "completion_tokens": 0},
+            {"tokens_in": 17, "tokens_out": 0},
+        ),
+    ],
+)
+def test_hook_distinguishes_missing_usage_from_zero(
+    make_proxy, upstream, counts, expected
+):
+    from panoptes.pricing import PricingTable
+
+    table = PricingTable.from_dict(
+        {
+            "currency": "USD",
+            "version": "v1",
+            "source": "fixture",
+            "models": {
+                "m": {
+                    "input_per_million": 1,
+                    "cached_input_per_million": 1,
+                    "output_per_million": 1,
+                }
+            },
+        }
+    )
+    hooks = Recorder()
+    _, client, path = make_proxy(hooks, pricing=table)
+    upstream.mode = "raw"
+    upstream.raw = (200, [], json.dumps({"choices": [], "usage": counts}).encode())
+    client.post("/v1/chat/completions", json={"model": "m", "messages": []})
+    ex = wait_after(hooks)
+    assert ex.usage == expected
+    assert ex.estimated_usd_micros == (17 if "tokens_out" in expected else None)
+    assert stored(path)[-1]["cost"].get("tokens_out") == expected.get("tokens_out")
+
+
+def test_unreadable_success_has_unknown_price(make_proxy, upstream):
+    hooks = Recorder()
+    _, client, _ = make_proxy(hooks)
+    upstream.mode = "raw"
+    upstream.raw = (200, [("Content-Encoding", "unsupported")], b"")
+    assert client.post("/v1/messages", json=BODY).status_code == 502
+    assert wait_after(hooks).estimated_usd_micros is None
+
+
+def test_gemini_buffering_follows_endpoint_operation(make_proxy, upstream):
+    _, client, _ = make_proxy(None)
+    upstream.mode = "dupkey"
+    target = "/v1beta/models/test:generateContent?label=streamGenerateContent"
+    assert client.post(target, json={}).status_code == 502
+
+
+@pytest.mark.parametrize(
+    ("route", "payload"),
+    [
+        (
+            "/v1/responses",
+            b'data: {"type":"response.completed","response":{"output":[]}}\n\n',
+        ),
+        ("/v1/chat/completions", b'data: {"choices":[]}\n\ndata: [DONE]\n\n'),
+        (
+            "/v1beta/models/test:streamGenerateContent",
+            b'[{"candidates":[{"finishReason":"STOP"}]}]',
+        ),
+    ],
+)
+def test_provider_terminal_stream_completes(make_proxy, upstream, route, payload):
+    hooks = Recorder()
+    _, client, path = make_proxy(hooks)
+    upstream.mode = "raw"
+    upstream.raw = (200, [], payload)
+    assert client.post(route, json=dict(BODY, stream=True)).content == payload
+    assert wait_after(hooks).complete is True
+    assert stored(path)[-1]["outcome"]["status"] == "success"
+
+
+# ---------------------------------------------------------------------------
+# Settlement reports what was persisted
+# ---------------------------------------------------------------------------
+
+TOOL_USE_RESPONSE = {
+    "id": "msg_tools",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-test",
+    "content": [
+        {"type": "tool_use", "id": f"toolu_{n}", "name": "read", "input": {}}
+        for n in range(2)
+    ],
+    "usage": {"input_tokens": 3, "output_tokens": 7},
+}
+
+
+class BatchFailsOn:
+    """A real AuditDB whose batch insert fails for chosen event types."""
+
+    def __init__(self, path, *failing_types):
+        self.db = AuditDB(str(path))
+        self.failing = set(failing_types)
+        self.single_inserts = 0
+
+    def insert_events(self, events):
+        if self.failing & {e["event_type"] for e in events}:
+            raise OSError("disk unavailable")
+        return self.db.insert_events(events)
+
+    def insert_event(self, event):
+        self.single_inserts += 1
+        return self.db.insert_event(event)
+
+    def stored(self):
+        return list(self.db.iter_events())
+
+
+class SingleInsertStore:
+    """A store without batches; inserts of chosen event types fail."""
+
+    def __init__(self, *failing_types):
+        self.failing = set(failing_types)
+        self.events = []
+
+    def insert_event(self, event):
+        if event["event_type"] in self.failing:
+            raise OSError("disk unavailable")
+        self.events.append(event)
+        return event["event_id"]
+
+
+def ids(events):
+    return [e["event_id"] for e in events]
+
+
+def responses(events):
+    return [e for e in events if e["event_type"] in ("model_response", "tool_call")]
+
+
+def test_a_withheld_reply_reports_its_stored_record(make_proxy, upstream):
+    upstream.mode = "dupkey"
+    hooks = Recorder()
+    _, client, db_path = make_proxy(hooks)
+
+    assert client.post("/v1/messages", json=BODY).status_code == 502
+
+    ex = wait_after(hooks)
+    stored_responses = responses(stored(db_path))
+    assert [e["outcome"]["status"] for e in stored_responses] == ["blocked"]
+    assert ids(ex.response_events) == ids(stored_responses)
+    assert (ex.outcome, ex.status, ex.upstream_status) == ("upstream_error", 502, 200)
+    assert ex.complete is False
+
+
+def test_an_invalid_reply_keeps_its_usage_and_reports_its_fallback(
+    make_proxy, upstream
+):
+    upstream.mode = "raw"
+    upstream.raw = (200, [], json.dumps(TOOL_USE_RESPONSE).encode())
+    hooks = Recorder()
+    _, client, db_path = make_proxy(hooks, max_tool_events_per_exchange=1)
+
+    assert client.post("/v1/messages", json=BODY).status_code == 502
+
+    ex = wait_after(hooks)
+    [record] = responses(stored(db_path))
+    assert record["outcome"]["status"] == "blocked"
+    assert ids(ex.response_events) == [record["event_id"]]
+    # The provider billed this reply even though Panoptes withheld it.
+    assert ex.usage == {"tokens_in": 3, "tokens_out": 7}
+    assert {k: record["cost"][k] for k in ex.usage} == ex.usage
+    assert (ex.outcome, ex.produced_output, ex.complete) == (
+        "upstream_error",
+        True,
+        False,
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+def test_a_failed_response_write_claims_no_events_but_keeps_usage(
+    tmp_path, upstream, stream
+):
+    store = BatchFailsOn(tmp_path / "a.db", "model_response")
+    hooks = Recorder()
+    server = ProxyServer(port=0, db=store, hooks=hooks)
+    try:
+        port = server.start()
+        httpx.post(
+            f"http://127.0.0.1:{port}/v1/messages", json=dict(BODY, stream=stream)
+        )
+        ex = wait_after(hooks)
+    finally:
+        server.stop()
+
+    assert ex.response_events == []
+    assert ex.usage["tokens_in"] == 3
+    # An atomic batch failed as a whole; it is not retried one event at a time.
+    assert responses(store.stored()) == [] and store.single_inserts == 0
+    assert ex.outcome == "forwarded" and ex.complete is True
+
+
+def test_a_single_insert_store_reports_the_events_that_were_stored(upstream):
+    upstream.mode = "raw"
+    upstream.raw = (200, [], json.dumps(TOOL_USE_RESPONSE).encode())
+    store = SingleInsertStore("tool_call")
+    hooks = Recorder()
+    server = ProxyServer(port=0, db=store, hooks=hooks)
+    try:
+        port = server.start()
+        response = httpx.post(f"http://127.0.0.1:{port}/v1/messages", json=BODY)
+        ex = wait_after(hooks)
+    finally:
+        server.stop()
+
+    assert response.status_code == 200
+    assert ids(ex.response_events) == ids(responses(store.events))
+    assert [e["event_type"] for e in ex.response_events] == ["model_response"]
+
+
+def test_a_partly_stored_request_intent_is_not_forwarded(upstream):
+    store = SingleInsertStore("tool_result")
+    hooks = Recorder()
+    server = ProxyServer(port=0, db=store, hooks=hooks)
+    body = dict(
+        BODY,
+        messages=[
+            {"role": "user", "content": "hello"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {}}
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}
+                ],
+            },
+        ],
+    )
+    try:
+        port = server.start()
+        response = httpx.post(f"http://127.0.0.1:{port}/v1/messages", json=body)
+        ex = wait_after(hooks)
+    finally:
+        server.stop()
+
+    assert response.status_code == 503 and upstream.requests == []
+    assert (ex.outcome, ex.request_sent, ex.response_events) == (
+        "not_forwarded",
+        False,
+        [],
+    )

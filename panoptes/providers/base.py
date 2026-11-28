@@ -23,6 +23,11 @@ class SSEParseError(ValueError):
 
 
 def _parse_sse_events(data: bytes) -> list[dict]:
+    events, _ = _parse_sse_frames(data)
+    return events
+
+
+def _parse_sse_frames(data: bytes) -> tuple[list[dict], bool]:
     """Parse an SSE byte stream into JSON data objects.
 
     This follows the EventSource framing rules relevant to provider responses:
@@ -45,6 +50,7 @@ def _parse_sse_events(data: bytes) -> list[dict]:
     events: list[dict] = []
     data_lines: list[str] = []
     event_number = 0
+    done = False
 
     def accumulated_payload_is_complete() -> bool:
         """Whether buffered data already forms one provider JSON event.
@@ -66,14 +72,17 @@ def _parse_sse_events(data: bytes) -> list[dict]:
             return False
 
     def dispatch() -> None:
-        nonlocal data_lines, event_number
+        nonlocal data_lines, event_number, done
         if not data_lines:
             return
 
         event_number += 1
         payload = "\n".join(data_lines)
         data_lines = []
+        if done:
+            raise SSEParseError("unexpected SSE data after [DONE]")
         if payload.strip() == "[DONE]":
+            done = True
             return
 
         try:
@@ -110,7 +119,23 @@ def _parse_sse_events(data: bytes) -> list[dict]:
             data_lines.append(value)
 
     dispatch()
-    return events
+    return events, done
+
+
+def _decode_function_arguments(arguments: Any, *, source: str) -> dict:
+    """Return one unambiguous function-argument object."""
+    if isinstance(arguments, str):
+        try:
+            decoded = _strict_json_loads(arguments)
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise SSEParseError(
+                f"{source} has incomplete, duplicate, or invalid arguments"
+            ) from exc
+    else:
+        decoded = arguments
+    if not isinstance(decoded, dict):
+        raise SSEParseError(f"{source} arguments must be a JSON object")
+    return decoded
 
 
 def _route_matches(path: str, routes: tuple[re.Pattern[str], ...]) -> bool:
@@ -124,12 +149,19 @@ def _route_matches(path: str, routes: tuple[re.Pattern[str], ...]) -> bool:
     return any(pattern.fullmatch(route) for pattern in routes)
 
 
-def _usage_count(usage: Any, field: str) -> int:
-    """A usage counter, or 0 when absent or not a non-negative integer."""
-    value = usage.get(field) if isinstance(usage, dict) else None
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return 0
-    return value
+def _total_usage_count(
+    usage: Any, target: str, required: str, *optional: str
+) -> dict[str, int]:
+    """Sum reported counters only when the required count and all parts are valid."""
+    if not isinstance(usage, dict) or required not in usage:
+        return {}
+    total = 0
+    for field in (required, *optional):
+        value = usage.get(field, 0)
+        if type(value) is not int or value < 0:
+            return {}
+        total += value
+    return {target: total}
 
 
 def _optional_usage_counts(usage: Any, fields: dict[str, str]) -> dict:
@@ -200,11 +232,13 @@ class Provider(ABC):
         raw_bytes: bytes,
         *,
         path: str | None = None,
+        require_terminal: bool = False,
     ) -> dict:
         """Reassemble a streaming response into a final response dict.
 
         ``path`` binds parsing to the requested endpoint when one provider has
-        multiple wire protocols. Enforcement callers should always supply it.
+        multiple wire protocols. Supply it when inspecting a routed response.
+        The proxy sets ``require_terminal`` when checking finality for the audit.
         """
 
     def extract_request_info(
@@ -356,6 +390,7 @@ class UnknownProvider(Provider):
         raw_bytes: bytes,
         *,
         path: str | None = None,
+        require_terminal: bool = False,
     ) -> dict:
         events = _parse_sse_events(raw_bytes)
         if events:
