@@ -326,3 +326,19 @@ def test_store_rejects_event_type_with_trailing_newline(db):
     with pytest.raises(ValidationError, match="Invalid event_type"):
         db.insert_event(make_event(event_type="agentgate.allow\n"))
     assert db.query() == []
+
+
+def test_no_schema_regex_accepts_a_value_with_a_trailing_newline():
+    """Every pattern that decides whether a name is legal must be fully anchored."""
+    import re
+
+    from panoptes import schema
+
+    patterns = [
+        value
+        for value in vars(schema).values()
+        if isinstance(value, re.Pattern)
+        and value.pattern.startswith(("^", "["))
+        and value.pattern.endswith("$")
+    ]
+    assert patterns == []

@@ -144,6 +144,7 @@ def test_normalize_no_derive_for_model_events(event_type):
         "outcome": {"status": "success"},
         "context": {},
     }
+    assert _derive_data_accessed(raw["action"], event_type) == []
     norm = normalize_event(raw)
     assert norm["action"]["data_accessed"] == [], (
         f"model_request should not derive data_accessed, got {norm['action']['data_accessed']}"
