@@ -73,6 +73,8 @@ All notable changes to Panoptes are recorded here. Releases follow
 
 ### Development
 
+- Removed unused internals: `AuditEventWriter.write_events`, `hooks.copy_events`
+  and the unread `AuditDB._chain` attribute.
 - Manage contributor tooling with uv. Dev and release tools are PEP 735
   dependency groups pinned in `uv.lock`, and CI installs with
   `uv sync --locked`. The `dev` and `release` extras are removed; users install

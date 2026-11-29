@@ -759,34 +759,3 @@ class AuditEventWriter:
                 f"Failed to persist {len(failures)} of {len(events)} audit events",
                 persisted=frozenset(persisted),
             ) from failures[0]
-
-    def write_events(
-        self,
-        *,
-        path: str,
-        method: str,
-        req_headers: dict[str, str],
-        req_body: dict | None,
-        resp_status: int,
-        resp_headers: dict[str, str],
-        resp_body: dict | None,
-        duration_ms: int,
-    ) -> list[dict]:
-        """Build all events for an exchange and write them.
-
-        Backward-compatible wrapper — generates a fresh run_id per call.
-        """
-        run_id = uuid.uuid4().hex
-        req_events, context = self.build_request_events(
-            path=path,
-            method=method,
-            req_headers=req_headers,
-            req_body=req_body,
-            run_id=run_id,
-        )
-        resp_events = self.build_response_events(
-            context, status=resp_status, body=resp_body, duration_ms=duration_ms
-        )
-        all_events = req_events + resp_events
-        self.write(all_events)
-        return all_events

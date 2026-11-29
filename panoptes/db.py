@@ -986,7 +986,6 @@ class AuditDB:
             raise ValueError("chain must be True, False or None")
         if read_only and chain is not None:
             raise ValueError("A read-only audit database cannot select a chain")
-        self._chain = chain
         if read_only and self._is_memory:
             raise ValueError("A read-only audit database needs a file path")
         if read_only:

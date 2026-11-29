@@ -6,7 +6,6 @@ returns. It imports no HTTP client, so it loads without the ``[proxy]`` extra.
 
 from __future__ import annotations
 
-import copy
 import json
 import re
 from collections.abc import Iterator, MutableMapping
@@ -460,7 +459,3 @@ def reject_response(reject: Reject) -> tuple[int, bytes, str]:
     except (TypeError, ValueError) as exc:
         raise ValueError(f"Reject.body must be JSON-serializable: {exc}") from None
     return status, encoded, reject.reason
-
-
-def copy_events(events: list[dict]) -> list[dict]:
-    return copy.deepcopy(events)
