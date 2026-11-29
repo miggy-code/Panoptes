@@ -49,13 +49,14 @@ All notable changes to Panoptes are recorded here. Releases follow
 - Every proxy error reply is JSON. An unexpected request-parsing error used to
   get the standard library's HTML page.
 
-### Removed
+### Breaking
 
-- **`AuditEventWriter.write_events` and `panoptes.hooks.copy_events` are gone.**
-  Both shipped in 0.3.0, and `AuditEventWriter` can be imported from
-  `panoptes.proxy`. Nothing in Panoptes called them. Replace `write_events`
-  with `build_request_events`, `build_response_events` and `write`. Replace
-  `copy_events` with `copy.deepcopy`.
+- **`AuditEventWriter.write_events` and `panoptes.hooks.copy_events` are
+  removed, with no deprecation period.** `write_events` shipped in 0.1.0 and
+  `copy_events` in 0.2.0. `AuditEventWriter` can be imported from
+  `panoptes.proxy`. Nothing in Panoptes called either name. Replace
+  `write_events` with `build_request_events`, `build_response_events` and
+  `write`. Replace `copy_events` with `copy.deepcopy`.
 
 ### Fixed
 
