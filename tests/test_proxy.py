@@ -428,16 +428,18 @@ def test_shared_run_id():
         "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
     }
 
-    events = writer.write_events(
+    req_events, context = writer.build_request_events(
         path="/v1/chat/completions",
         method="POST",
         req_headers={},
         req_body=req_body,
-        resp_status=200,
-        resp_headers={"content-type": "application/json"},
-        resp_body=resp_body,
-        duration_ms=150,
+        run_id=uuid.uuid4().hex,
     )
+    resp_events = writer.build_response_events(
+        context, status=200, body=resp_body, duration_ms=150
+    )
+    events = req_events + resp_events
+    writer.write(events)
 
     assert len(events) >= 3, f"Expected at least 3 events, got {len(events)}"
     run_ids = {e["agent"]["run_id"] for e in events}
