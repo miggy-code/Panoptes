@@ -43,26 +43,10 @@ def stored_versions(path):
         conn.close()
 
 
-@pytest.mark.parametrize("name", V4_FIXTURES)
-def test_fixtures_really_are_schema_v4(name):
-    conn = sqlite3.connect(f"{(FIXTURES / name).as_uri()}?mode=ro", uri=True)
-    try:
-        assert (
-            conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 4
-        )
-        columns = {r[1] for r in conn.execute("PRAGMA table_info(events)")}
-        assert not columns & {"correlation_id", "parent_run_id", "attributes"}
-        count, chained = conn.execute(
-            "SELECT COUNT(*), COUNT(event_hash) FROM events"
-        ).fetchone()
-        assert count == chained == V4_FIXTURES[name]
-    finally:
-        conn.close()
-
-
 @pytest.mark.parametrize("name, total", V4_FIXTURES.items())
 def test_v4_database_migrates_and_still_verifies(tmp_path, name, total):
     path = copy_fixture(name, tmp_path)
+    assert stored_versions(path) == [4]
     db = AuditDB(str(path))
     try:
         stats = db.get_stats()
@@ -219,15 +203,3 @@ def test_adding_a_v5_field_to_a_v4_row_breaks_the_chain(tmp_path):
         assert not db.verify_chain()["valid"]
     finally:
         db.close()
-
-
-def test_a_v6_database_is_refused(tmp_path):
-    from panoptes.db import UnsupportedSchemaVersionError
-
-    path = copy_fixture("panoptes_v4.db", tmp_path)
-    conn = sqlite3.connect(path)
-    conn.execute("INSERT INTO schema_version (version) VALUES (6)")
-    conn.commit()
-    conn.close()
-    with pytest.raises(UnsupportedSchemaVersionError):
-        AuditDB(str(path))

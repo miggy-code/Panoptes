@@ -47,8 +47,9 @@ event stronger provenance than its capture fields state.
   reject duplicate JSON object keys. Otherwise the client and the audit trail
   could read different values. Panoptes withholds a buffered reply that has
   duplicate keys.
-- **No unrecorded requests.** If Panoptes cannot build a request's audit
-  events, it answers HTTP 500 and forwards nothing. Otherwise an input that
+- **Request construction.** If Panoptes cannot build a request's audit
+  events, it answers HTTP 400 (invalid metadata) or 500 (unexpected error) and
+  forwards nothing. Otherwise an input that
   breaks event construction would pass through unseen.
 - **Streams pass through.** Panoptes sends stream data to the client before it
   inspects it. Stream capture has a size limit and is marked incomplete when it
@@ -58,6 +59,22 @@ event stronger provenance than its capture fields state.
   upstreams.
 - **Hermes is best-effort.** Hermes lifecycle hooks are best-effort
   observations. If an audit write fails, the agent continues.
+
+## Failure behavior
+
+| Condition | Upstream request | Client response | Durable evidence | Hook notification |
+|---|---|---|---|---|
+| Request framing, routing, or event construction fails | Never sent | Error | No exchange events | Neither callback |
+| Hook rejects or raises | Never sent | Rejection or 502 | Best-effort refusal record | Both callbacks |
+| Request intent write fails with hooks | Never sent | 503 | Intent may be partial | Both callbacks |
+| Request intent write fails without hooks | Forwarded | Normal relay | Response write retries the request events that were not stored | No hooks |
+| Buffered reply has ambiguous JSON, exceeds the limit, or produces invalid audit events | Sent | 502 | Best-effort failure record | Both if installed |
+| Reply cannot be inspected after streaming starts | Sent | Bytes already relayed | Best-effort incomplete record | Both if installed |
+| Response write fails | Already attempted | Relay follows the inspection result | An atomic store keeps none of the batch; a single-insert store may keep part | Both; `response_events` lists only stored events |
+
+These entries describe a running process. A crash can interrupt a callback or a write.
+An unreadable buffered reply can still be delivered with an incomplete audit record.
+The proxy withholds it for the specific buffered failures listed above.
 
 ## Audit evidence
 

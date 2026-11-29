@@ -92,8 +92,9 @@ Panoptes *fails closed* on traffic that it cannot record correctly:
   and file uploads.
 - It refuses requests that are malformed, too large, or have duplicate JSON
   keys.
-- It refuses a request with HTTP 500 when it cannot build the request's audit
-  events. Forwarding it would leave the exchange unrecorded.
+- It refuses a request when it cannot build the request's audit events: HTTP
+  400 for metadata it cannot represent, HTTP 500 for an unexpected error.
+  Forwarding it would leave the exchange unrecorded.
 - It replaces a buffered reply with HTTP 502 when the reply has a duplicate
   JSON key. The client and the audit trail could read different values.
 - It replaces a buffered reply with HTTP 502 when the reply is larger than the
@@ -177,6 +178,7 @@ not authenticate the host.
 panoptes query --agent hermes --event-type agent_step --limit 50
 panoptes session <session-id> [--limit N] [--json]
 panoptes evidence <event-id>
+panoptes unfinished [--older-than SECONDS] [--limit N] [--json]
 
 panoptes verify                              # check the local hash chain
 panoptes checkpoint > checkpoint.json        # store this file somewhere else
@@ -185,6 +187,11 @@ panoptes verify --checkpoint checkpoint.json # later: prove history only grew
 
 - `session` shows a timeline with status, tool or model, duration, and IDs.
 - `evidence` shows the events related to one event, in the same format.
+- `unfinished` lists proxy exchanges that have a request record and no
+  response record. A crash, a stop past its grace period, or a failed write
+  leaves one. Requests newer than `--older-than` (default 600 seconds) are
+  skipped, because they may still be running. It prints the selected and
+  matching counts.
 - `session` selects up to 10,000 of the newest events. When it shows only
   part of a session, it prints the selected and matching counts.
 - Read-only commands need an existing audit database. A missing or empty
@@ -222,6 +229,7 @@ prompts, tool arguments, or results. For the mapping and delivery limits, read
 | `panoptes query` | Find events by agent, type, tool, or time |
 | `panoptes session <id>` | Show a session timeline |
 | `panoptes evidence <id>` | Show the events related to one event |
+| `panoptes unfinished` | List exchanges with a request record and no response record |
 | `panoptes verify` | Verify the local chain or a stored checkpoint |
 | `panoptes checkpoint` | Print the current chain checkpoint |
 | `panoptes export-otel` | Export event metadata over OTLP/HTTP |
@@ -241,9 +249,13 @@ uses a supported protocol.
 
 The parsers recognize these tool types:
 
-- **OpenAI:** function, custom, computer, shell, apply-patch, and hosted tools.
-- **Anthropic:** client and server tool blocks.
-- **Gemini:** function, built-in tool, and code-execution parts.
+- **OpenAI:** function, custom, computer, local shell, shell, apply-patch, and
+  namespace tools run by the client. Web search, file search, code
+  interpreter, image generation, MCP, and tool search run at OpenAI.
+- **Anthropic:** client tools (functions, computer, memory) and server tools
+  (web search, web fetch, code execution, tool search).
+- **Gemini:** function declarations and computer use run by the client. Google
+  Search, code execution, URL context, Maps, and file search run at Google.
 
 Panoptes records an unrecognized tool type under `action.unknown_tool_types`.
 It never treats an unknown type as safe. New provider features need a parser

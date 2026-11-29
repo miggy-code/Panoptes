@@ -5,12 +5,12 @@ import json
 import os
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from panoptes import __version__
 from panoptes.db import AuditDB
-from panoptes.schema import redact_secrets
+from panoptes.schema import _format_utc, redact_secrets
 
 
 def _open_existing_db(db_path: str, *, read_only: bool = True) -> AuditDB:
@@ -324,6 +324,43 @@ def cmd_evidence(args):
         _print_timeline_event(event)
 
 
+def cmd_unfinished(args):
+    """List exchanges that have a request record and no response record."""
+    before = _format_utc(
+        datetime.now(timezone.utc) - timedelta(seconds=args.older_than)
+    )
+    db = _open_existing_db(args.db_path)
+    try:
+        found = db.unfinished_exchanges(before=before, limit=args.limit)
+    finally:
+        db.close()
+    events, matching = found["events"], found["matching_count"]
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "before": before,
+                    "selected_count": len(events),
+                    "matching_count": matching,
+                    "partial": len(events) < matching,
+                    "events": events,
+                },
+                indent=2,
+            )
+        )
+        return
+    selection = f"{len(events)} of {matching} exchanges"
+    if len(events) < matching:
+        selection += f"; showing the newest {args.limit}"
+    print(f"Unfinished before {before}: {selection}")
+    print(
+        "Each has a request record and no response record: cut short, a failed "
+        "write, or still running."
+    )
+    for event in events:
+        _print_timeline_event(event)
+
+
 def cmd_verify(args):
     """Verify the chain, optionally against a separately stored checkpoint."""
     db = _open_existing_db(args.db_path)
@@ -523,6 +560,31 @@ def main(argv=None):
     )
     evidence_parser.add_argument("event_id", help="Event ID to inspect")
 
+    # --- unfinished exchanges ---
+    unfinished_parser = subparsers.add_parser(
+        "unfinished",
+        help="List proxy exchanges with a request record and no response record",
+        parents=[db_opts],
+    )
+    unfinished_parser.add_argument(
+        "--older-than",
+        type=float,
+        default=600.0,
+        help="Skip requests newer than this many seconds; they may still be "
+        "running (default: 600)",
+    )
+    unfinished_parser.add_argument(
+        "--limit",
+        type=int,
+        default=100,
+        help="Newest exchanges to show (1–10000; default: 100)",
+    )
+    unfinished_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print full request events and selection counts as JSON",
+    )
+
     # --- local hash-chain integrity ---
     verify_parser = subparsers.add_parser(
         "verify",
@@ -541,8 +603,13 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
 
-    if args.command in ("session", "export-otel") and not 1 <= args.limit <= 10000:
+    if (
+        args.command in ("session", "export-otel", "unfinished")
+        and not 1 <= args.limit <= 10000
+    ):
         parser.error("--limit must be between 1 and 10000")
+    if args.command == "unfinished" and args.older_than < 0:
+        parser.error("--older-than must not be negative")
 
     if args.command == "proxy":
         try:
@@ -584,6 +651,7 @@ def main(argv=None):
             "status": cmd_status,
             "session": cmd_session,
             "evidence": cmd_evidence,
+            "unfinished": cmd_unfinished,
             "verify": cmd_verify,
             "checkpoint": cmd_checkpoint,
         }

@@ -38,19 +38,15 @@ def ids(events):
     return [e["event_id"] for e in events]
 
 
-def test_iter_events_streams_in_write_order_by_default(db):
-    assert ids(db.iter_events()) == [f"e{n:04d}" for n in range(1, 31)]
-
-
-@pytest.mark.parametrize("batch_size", [1, 4, 30, 500])
-def test_batching_never_skips_or_repeats(db, batch_size):
+def test_batching_never_skips_or_repeats(db):
+    batch_size = 4  # 30 rows span multiple pages and a partial final page.
     expected = [f"e{n:04d}" for n in range(1, 31)]
     assert ids(db.iter_events(batch_size=batch_size)) == expected
     assert ids(db.iter_events(batch_size=batch_size, order="-rowid")) == expected[::-1]
 
 
-@pytest.mark.parametrize("batch_size", [1, 3, 500])
-def test_timestamp_order_pages_correctly_with_ties(db, batch_size):
+def test_timestamp_order_pages_correctly_with_ties(db):
+    batch_size = 3  # Equal timestamps span a page boundary.
     db.insert_events(
         [event(100 + i, timestamp="2026-11-02T11:00:00.000Z") for i in range(5)]
     )

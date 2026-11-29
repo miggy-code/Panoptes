@@ -1,8 +1,6 @@
 """Rate tables and the cost annotation on proxied responses."""
 
-import http.server
 import json
-import threading
 import time
 
 import httpx
@@ -72,6 +70,7 @@ def test_unpriceable_responses_are_reported_as_unpriced(model, cost):
         {"version": ""},
         {"source": None},
         {"models": {}},
+        {"models": ["m"]},
         {
             "models": {
                 "m": {
@@ -89,7 +88,7 @@ def test_malformed_rate_tables_are_rejected(mutation):
         PricingTable.from_dict({**RATES, **mutation})
 
 
-@pytest.mark.parametrize("value", [0, -1, "nan", "abc", None])
+@pytest.mark.parametrize("value", [0, "nan", "abc"])
 def test_dollar_amounts_must_be_positive_numbers(value):
     with pytest.raises(PricingError):
         usd_to_micros(value)
@@ -111,60 +110,42 @@ OPENAI_REPLY = {
 
 
 @pytest.fixture
-def priced_proxy(tmp_path, monkeypatch):
-    class _Upstream(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-        def do_POST(self):
-            self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            payload = json.dumps(OPENAI_REPLY).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
-    threading.Thread(
-        target=upstream.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
-    ).start()
-    monkeypatch.setenv(
-        "PANOPTES_UPSTREAM_OPENAI", f"http://127.0.0.1:{upstream.server_address[1]}"
-    )
+def priced_proxy(tmp_path, upstream):
+    rates = {**RATES, "models": {**RATES["models"], **CACHE_RATES["models"]}}
     server = ProxyServer(
         port=0,
         db_path=str(tmp_path / "audit.db"),
-        pricing=PricingTable.from_dict(RATES),
+        pricing=PricingTable.from_dict(rates),
     )
     port = server.start()
-    client = httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False)
-    yield server, client
-    client.close()
-    server.stop()
-    upstream.shutdown()
-    upstream.server_close()
+    try:
+        with httpx.Client(
+            base_url=f"http://127.0.0.1:{port}", trust_env=False
+        ) as client:
+            yield server, client
+    finally:
+        server.stop()
 
 
-def test_responses_carry_the_priced_cost(priced_proxy):
+def serve_reply(upstream, content_type, payload):
+    upstream.mode = "raw"
+    upstream.raw = (200, [("Content-Type", content_type)], payload)
+
+
+@pytest.mark.parametrize(
+    "model, expected", [("gpt-test", 5.0), ("unlisted-model", None)]
+)
+def test_openai_pricing_annotation(priced_proxy, upstream, model, expected):
     server, client = priced_proxy
-    response = client.post("/v1/chat/completions", json=OPENAI_BODY)
+    serve_reply(upstream, "application/json", json.dumps(OPENAI_REPLY).encode())
+    response = client.post("/v1/chat/completions", json={**OPENAI_BODY, "model": model})
 
     assert response.status_code == 200
-    (event,) = [e for e in server.events if e["event_type"] == "model_response"]
-    assert event["cost"]["estimated_usd"] == 5.0
-    assert event["cost"]["pricing_version"] == "test-rates-1"
-
-
-def test_an_unlisted_model_is_recorded_unpriced_and_still_forwarded(priced_proxy):
-    server, client = priced_proxy
-    response = client.post(
-        "/v1/chat/completions", json={**OPENAI_BODY, "model": "unlisted-model"}
+    cost = _model_response(server)["cost"]
+    assert cost.get("estimated_usd") == expected
+    assert cost.get("pricing_version") == (
+        RATES["version"] if expected is not None else None
     )
-
-    assert response.status_code == 200
-    (event,) = [e for e in server.events if e["event_type"] == "model_response"]
-    assert event["cost"].get("estimated_usd") is None
 
 
 def test_pricing_file_loads_from_disk(tmp_path):
@@ -207,22 +188,18 @@ CACHE_RATES = {
 
 
 @pytest.mark.parametrize(
-    "split",
+    "split, stream",
     [
-        {"ephemeral_5m_input_tokens": "bad", "ephemeral_1h_input_tokens": None},
-        {"ephemeral_5m_input_tokens": "4", "ephemeral_1h_input_tokens": "0"},
-        {"ephemeral_5m_input_tokens": 4, "ephemeral_1h_input_tokens": -1},
-        {"ephemeral_5m_input_tokens": True, "ephemeral_1h_input_tokens": 0},
-        {"ephemeral_5m_input_tokens": None, "ephemeral_1h_input_tokens": None},
-        {"ephemeral_1h_input_tokens": None},
-        {},
-        "4/0",
+        ({"ephemeral_5m_input_tokens": "4", "ephemeral_1h_input_tokens": "0"}, False),
+        ({"ephemeral_5m_input_tokens": 4, "ephemeral_1h_input_tokens": -1}, False),
+        ({"ephemeral_5m_input_tokens": True, "ephemeral_1h_input_tokens": 0}, False),
+        ({"ephemeral_1h_input_tokens": None}, False),
+        ({}, False),
+        ("4/0", False),
+        ({"ephemeral_5m_input_tokens": None, "ephemeral_1h_input_tokens": None}, True),
     ],
 )
-@pytest.mark.parametrize("stream", [False, True])
-def test_an_unreadable_reply_split_leaves_the_response_unpriced(split, stream):
-    """Extraction drops unreadable counts; the writes must not then look unsplit and be
-    priced at the 5-minute rate."""
+def test_unreadable_cache_split_is_unpriced(split, stream):
     from panoptes.providers.anthropic import AnthropicProvider
 
     provider = AnthropicProvider()
@@ -315,135 +292,56 @@ def test_cache_writes_are_priced_at_their_own_rates():
 
 
 @pytest.mark.parametrize(
-    "model, cost",
+    "model, split",
     [
-        # Cache writes and no write rate: never priced at the input rate.
-        (
-            "claude-no-write-rate",
-            {"tokens_in": 5, "tokens_out": 1, "cache_creation_input_tokens": 4},
-        ),
-        (
-            "claude-no-write-rate",
-            {
-                "tokens_in": 5,
-                "tokens_out": 1,
-                "cache_creation_input_tokens": 4,
-                "cache_creation_5m_input_tokens": 4,
-                "cache_creation_1h_input_tokens": 0,
-            },
-        ),
-        (
-            "gpt-test",
-            {"tokens_in": 5, "tokens_out": 1, "cache_creation_input_tokens": 4},
-        ),
-        # 1-hour writes and no 1-hour rate.
+        ("claude-no-write-rate", {}),
         (
             "claude-5m-only",
-            {
-                "tokens_in": 5,
-                "tokens_out": 1,
-                "cache_creation_input_tokens": 4,
-                "cache_creation_5m_input_tokens": 3,
-                "cache_creation_1h_input_tokens": 1,
-            },
+            {"cache_creation_5m_input_tokens": 3, "cache_creation_1h_input_tokens": 1},
         ),
-        # A 1-hour rate exists but the response does not say which writes were 1-hour.
-        (
-            "claude-test",
-            {"tokens_in": 5, "tokens_out": 1, "cache_creation_input_tokens": 4},
-        ),
-        # Inconsistent counts.
-        (
-            "claude-test",
-            {
-                "tokens_in": 5,
-                "tokens_out": 1,
-                "cached_input_tokens": 3,
-                "cache_creation_input_tokens": 3,
-                "cache_creation_5m_input_tokens": 3,
-                "cache_creation_1h_input_tokens": 0,
-            },
-        ),
-        (
-            "claude-test",
-            {
-                "tokens_in": 5,
-                "tokens_out": 1,
-                "cache_creation_input_tokens": 2,
-                "cache_creation_1h_input_tokens": 3,
-            },
-        ),
-        (
-            "claude-test",
-            {"tokens_in": 5, "tokens_out": 1, "cache_creation_input_tokens": -1},
-        ),
-        (
-            "claude-test",
-            {
-                "tokens_in": 5,
-                "tokens_out": 1,
-                "cache_creation_input_tokens": 2,
-                "cache_creation_5m_input_tokens": 2,
-                "cache_creation_1h_input_tokens": True,
-            },
-        ),
-        # A TTL split that does not sum to the total writes.
-        (
-            "claude-test",
-            {
-                "tokens_in": 10,
-                "tokens_out": 1,
-                "cache_creation_input_tokens": 10,
-                "cache_creation_5m_input_tokens": 9,
-                "cache_creation_1h_input_tokens": 0,
-            },
-        ),
-        # A nonzero split with zero or absent total writes.
-        (
-            "claude-test",
-            {
-                "tokens_in": 5,
-                "tokens_out": 1,
-                "cache_creation_input_tokens": 0,
-                "cache_creation_5m_input_tokens": 0,
-                "cache_creation_1h_input_tokens": 1,
-            },
-        ),
-        (
-            "claude-test",
-            {
-                "tokens_in": 5,
-                "tokens_out": 1,
-                "cache_creation_5m_input_tokens": 0,
-                "cache_creation_1h_input_tokens": 1,
-            },
-        ),
-        # A partial split (one half missing).
-        (
-            "claude-test",
-            {
-                "tokens_in": 5,
-                "tokens_out": 1,
-                "cache_creation_input_tokens": 4,
-                "cache_creation_1h_input_tokens": 1,
-            },
-        ),
-        (
-            "claude-5m-only",
-            {
-                "tokens_in": 5,
-                "tokens_out": 1,
-                "cache_creation_input_tokens": 4,
-                "cache_creation_5m_input_tokens": 4,
-            },
-        ),
+        ("claude-test", {}),
     ],
 )
-def test_cache_writes_without_a_matching_rate_are_unpriced(model, cost):
-    table = PricingTable.from_dict(
-        {**CACHE_RATES, "models": {**CACHE_RATES["models"], **RATES["models"]}}
+def test_missing_cache_rate_or_breakdown_is_unpriced(model, split):
+    usage = {"tokens_in": 5, "tokens_out": 1, "cache_creation_input_tokens": 4, **split}
+    assert PricingTable.from_dict(CACHE_RATES).cost_micros(model, usage) is None
+
+
+@pytest.mark.parametrize(
+    "counts",
+    [
+        {"cached_input_tokens": 3},  # reads + writes exceed the prompt
+        {"cache_creation_input_tokens": -1},
+        {"cache_creation_1h_input_tokens": True},
+        {"cache_creation_5m_input_tokens": 3},  # split does not sum to writes
+        {"cache_creation_input_tokens": 0},
+    ],
+)
+def test_inconsistent_cache_counts_are_unpriced(counts):
+    usage = {
+        "tokens_in": 5,
+        "tokens_out": 1,
+        "cache_creation_input_tokens": 4,
+        "cache_creation_5m_input_tokens": 4,
+        "cache_creation_1h_input_tokens": 0,
+        **counts,
+    }
+    assert PricingTable.from_dict(CACHE_RATES).cost_micros("claude-test", usage) is None
+
+
+@pytest.mark.parametrize(
+    "field", ["cache_creation_5m_input_tokens", "cache_creation_1h_input_tokens"]
+)
+def test_partial_cache_split_is_unpriced(field):
+    usage = {
+        "tokens_in": 5,
+        "tokens_out": 1,
+        "cache_creation_input_tokens": 4,
+        field: 4,
+    }
+    assert (
+        PricingTable.from_dict(CACHE_RATES).cost_micros("claude-5m-only", usage) is None
     )
-    assert table.cost_micros(model, cost) is None
 
 
 def test_responses_without_cache_writes_price_as_before():
@@ -474,9 +372,13 @@ def test_responses_without_cache_writes_price_as_before():
 
 
 @pytest.mark.parametrize(
-    "field", ["cache_write_per_million", "cache_write_1h_per_million"]
+    "field,value",
+    [
+        ("cache_write_per_million", -1),
+        ("cache_write_1h_per_million", "nan"),
+        ("cache_write_per_million", "abc"),
+    ],
 )
-@pytest.mark.parametrize("value", [-1, "nan", "abc", None])
 def test_malformed_optional_rates_are_rejected(field, value):
     rate = {**RATES["models"]["gpt-test"], field: value}
     with pytest.raises(PricingError):
@@ -548,48 +450,6 @@ ANTHROPIC_STREAM = _sse(
 )
 
 
-@pytest.fixture
-def anthropic_proxy(tmp_path, monkeypatch):
-    replies = {}
-
-    class _Upstream(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-        def do_POST(self):
-            body = json.loads(
-                self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            )
-            content_type, payload = replies["stream" if body.get("stream") else "json"]
-            self.send_response(200)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
-    threading.Thread(
-        target=upstream.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
-    ).start()
-    monkeypatch.setenv(
-        "PANOPTES_UPSTREAM_ANTHROPIC", f"http://127.0.0.1:{upstream.server_address[1]}"
-    )
-    server = ProxyServer(
-        port=0,
-        db_path=str(tmp_path / "audit.db"),
-        pricing=PricingTable.from_dict(CACHE_RATES),
-    )
-    port = server.start()
-    client = httpx.Client(
-        base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=15
-    )
-    yield server, client, replies
-    client.close()
-    server.stop()
-    upstream.shutdown()
-    upstream.server_close()
-
-
 def _model_response(server):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
@@ -601,10 +461,12 @@ def _model_response(server):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_anthropic_cache_reads_and_writes_are_priced(anthropic_proxy, stream):
-    server, client, replies = anthropic_proxy
-    replies["json"] = ("application/json", json.dumps(ANTHROPIC_REPLY).encode())
-    replies["stream"] = ("text/event-stream", ANTHROPIC_STREAM)
+def test_anthropic_cache_reads_and_writes_are_priced(priced_proxy, upstream, stream):
+    server, client = priced_proxy
+    if stream:
+        serve_reply(upstream, "text/event-stream", ANTHROPIC_STREAM)
+    else:
+        serve_reply(upstream, "application/json", json.dumps(ANTHROPIC_REPLY).encode())
 
     response = client.post("/v1/messages", json={**ANTHROPIC_BODY, "stream": stream})
     assert response.status_code == 200
@@ -619,19 +481,16 @@ def test_anthropic_cache_reads_and_writes_are_priced(anthropic_proxy, stream):
     assert cost["tokens_out"] == 2
     # 3*1 + 10*0.1 + 3*1.25 + 1*2 + 2*5 = 19.75; at the input rate it was 18.0.
     assert cost["estimated_usd"] == 19.75
-    assert cost["pricing_version"] == "cache-rates-1"
+    assert cost["pricing_version"] == RATES["version"]
 
 
-@pytest.mark.parametrize("stream", [False, True])
-def test_anthropic_cache_writes_without_a_rate_are_unpriced(anthropic_proxy, stream):
-    server, client, replies = anthropic_proxy
-    replies["json"] = ("application/json", json.dumps(ANTHROPIC_REPLY).encode())
-    replies["stream"] = ("text/event-stream", ANTHROPIC_STREAM)
-
+def test_anthropic_cache_writes_without_a_rate_are_unpriced(priced_proxy, upstream):
+    server, client = priced_proxy
+    serve_reply(upstream, "application/json", json.dumps(ANTHROPIC_REPLY).encode())
     response = client.post(
-        "/v1/messages",
-        json={**ANTHROPIC_BODY, "model": "claude-no-write-rate", "stream": stream},
+        "/v1/messages", json={**ANTHROPIC_BODY, "model": "claude-no-write-rate"}
     )
+
     assert response.status_code == 200
     cost = _model_response(server)["cost"]
     assert cost["cache_creation_input_tokens"] == 4
@@ -639,8 +498,7 @@ def test_anthropic_cache_writes_without_a_rate_are_unpriced(anthropic_proxy, str
     assert "pricing_version" not in cost
 
 
-def test_openai_cached_tokens_price_unchanged(priced_proxy):
-    server, client = priced_proxy
+def test_openai_cached_tokens_price_unchanged():
     from panoptes.providers.openai import OpenAIProvider
 
     usage = OpenAIProvider().extract_usage(

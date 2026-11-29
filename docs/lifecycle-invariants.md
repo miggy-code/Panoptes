@@ -30,6 +30,11 @@ It is not proof that a client-side tool ran.
   the capture is incomplete.
 - **Two statuses.** The status sent to the client and the upstream status are
   separate observations.
+- **Settlement reports stored evidence.** `after_exchange.response_events`
+  holds the response events that were stored for the exchange. This includes
+  the failure record of a withheld or uninspectable reply. A failed write
+  leaves its events out. Usage and price come from the upstream reply, so a
+  failed write does not change them.
 
 ## Streams
 
@@ -37,16 +42,22 @@ It is not proof that a client-side tool ran.
   rejects malformed UTF-8, malformed JSON, and event data that is not a JSON
   object. It also accepts compatible streams that put complete JSON objects
   one after another without separators.
+- **Anthropic messages.** A complete stream has one `message_start` and one
+  `message_stop` around its events. Pings may occur outside the message.
 - **Anthropic blocks.** Content blocks have an index. A block must start before
   its deltas and stop once. An unfinished or contradictory block fails
   inspection.
 - **OpenAI Responses items.** The parser tracks items and their argument
   fragments by output index. It checks the final output against the earlier
   fragments. Conflicting or incomplete evidence fails inspection.
-- **Other protocols.** Chat Completions and Gemini use their own reconstruction
-  rules.
-- **Bounded capture.** Stream capture has a size limit. The end of the
-  transport does not prove that Panoptes saw the provider's final marker.
+- **Gemini candidates.** Stream reconstruction keeps each candidate’s index,
+  parts, and finish reason. Tool calls pair with results inside one candidate.
+  An unpaired result fails inspection.
+- **Bounded capture.** Stream capture has a size limit. Stream inspection checks the provider's terminal evidence.
+  Chat Completions ends with `[DONE]`, Responses with `response.completed`,
+  and Anthropic with `message_stop`. Gemini needs a finish reason for every
+  observed candidate or a blocked prompt. Missing terminal evidence or an
+  in-band failure leaves inspection incomplete after delivery.
 
 ## Hermes and storage
 
@@ -64,11 +75,17 @@ It is not proof that a client-side tool ran.
 - **Full rewrites.** Local verification cannot find a full rewrite of the
   history. You need a checkpoint stored somewhere else.
 - **Batches.** Panoptes validates and normalizes a batch before it writes. It
-  commits or rolls back the batch and the chain-head update as one unit.
+  commits or rolls back the batch and the chain-head update as one unit. The
+  proxy does not retry a failed batch one event at a time. A store that has
+  only `insert_event` writes each event on its own, and the proxy keeps track
+  of the events that were stored.
 - **Idempotency.** Only the same `event_id` with the same canonical payload is
   idempotent. `call_id` links observations. It does not remove duplicates.
 - **Plugin installation.** The installer replaces each file atomically, but
   not all files in one transaction. If an install stops partway, run it again.
+  The installed `hermes_hooks.py` imports only the standard library and
+  `_message_hash.py`, which the installer copies beside it. The proxy and the
+  plugin hash messages with that one module.
 
 ## Known limits
 

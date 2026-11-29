@@ -32,6 +32,7 @@ _PLUGIN_FILES = (
     "plugin.yaml",
     "__init__.py",
     "hermes_hooks.py",
+    "_message_hash.py",
 )
 
 # The generated plugin.py is a thin entrypoint shim: the implementation lives
@@ -140,12 +141,15 @@ def install(dry_run: bool = False) -> bool:
     _atomic_private_write(plugin_path, PLUGIN_PY)
     print(f"Wrote: {plugin_path}")
 
+    # hermes_hooks.py runs from the plugin directory without the panoptes
+    # package when a sink is configured, so its imports are copied with it.
+    package = Path(__file__).parent
     for name, content in (
         ("plugin.yaml", PLUGIN_YAML),
         ("__init__.py", PLUGIN_INIT),
-        (
-            "hermes_hooks.py",
-            Path(__file__).with_name("hermes_hooks.py").read_text(encoding="utf-8"),
+        *(
+            (module, (package / module).read_text(encoding="utf-8"))
+            for module in ("hermes_hooks.py", "_message_hash.py")
         ),
     ):
         _atomic_private_write(plugin_dir / name, content)
@@ -183,7 +187,7 @@ def uninstall(dry_run: bool = False) -> bool:
     # Python caches the imported entrypoint beside it.
     cache_dir = plugin_dir / "__pycache__"
     if cache_dir.is_dir() and not cache_dir.is_symlink():
-        for stem in ("plugin", "__init__", "hermes_hooks"):
+        for stem in ("plugin", "__init__", "hermes_hooks", "_message_hash"):
             for cached in cache_dir.glob(stem + ".*.pyc"):
                 cached.unlink()
         try:

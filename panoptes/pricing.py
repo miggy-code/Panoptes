@@ -83,8 +83,11 @@ class PricingTable:
             or not source
         ):
             raise PricingError("pricing table needs a version and a source")
+        raw_models = raw.get("models") or {}
+        if not isinstance(raw_models, dict):
+            raise PricingError("pricing table models must be an object")
         models: dict[str, dict[str, Decimal]] = {}
-        for name, rate in (raw.get("models") or {}).items():
+        for name, rate in raw_models.items():
             if not isinstance(rate, dict):
                 raise PricingError(f"rate for {name} must be an object")
             parsed = {}

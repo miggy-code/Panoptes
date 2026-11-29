@@ -5,8 +5,36 @@ All notable changes to Panoptes are recorded here. Releases follow
 
 ## [Unreleased]
 
+### Added
+
+- `panoptes unfinished` and `AuditDB.unfinished_exchanges()` list proxy
+  exchanges that have a request record and no response record.
+
 ### Changed
 
+- Mark Anthropic streams with missing or repeated message boundaries incomplete.
+- `after_exchange.response_events` now lists only the response events that
+  were stored. It includes the failure record of a withheld reply, which was
+  missing before, and leaves out events whose write failed. A reply withheld
+  because its events were invalid keeps the provider's usage and price.
+- A buffered reply that Panoptes withholds (ambiguous JSON or invalid audit
+  events) now settles with `outcome="upstream_error"`, as an oversized one
+  does. It was `"forwarded"`, although the client never received the reply.
+- A provider parser that raises an unexpected error now leaves an incomplete
+  response record. Before, a streamed reply could end with no response record.
+- The proxy no longer retries a failed `insert_events` batch one event at a
+  time. That retry could store part of an exchange that the batch was meant to
+  store as one unit.
+- The Hermes installer also copies `_message_hash.py`. The proxy and the
+  plugin now share that one message-hash function, and the proxy no longer
+  imports the Hermes adapter. Plugins installed earlier keep working.
+- Gemini stream capture preserves separate candidates and their finish reasons.
+  Buffered and streamed inspection match hosted tool results within each candidate.
+- The proxy removes recognized query credentials from the audit path in both
+  modes. Gemini routing uses the endpoint operation to select streaming.
+- A successful empty model reply or a stream missing its terminal evidence
+  leaves the audit incomplete. Partial usage preserves missing counters and
+  leaves the price unknown.
 - A streamed request whose upstream fails before the response head is now
   recorded like a buffered one: the gateway status and error body. It was
   recorded as "Audit capture limit reached". An upstream stream with an
@@ -28,6 +56,8 @@ All notable changes to Panoptes are recorded here. Releases follow
   proxy then forwarded the request with an empty context, and in hook mode it
   dropped the connection without a reply. Both modes now answer HTTP 500 and
   forward nothing.
+- **A rate table whose `models` is not an object raises `PricingError`.** It
+  used to raise `AttributeError`.
 
 ### Documentation
 

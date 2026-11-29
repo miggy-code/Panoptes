@@ -13,8 +13,8 @@ import uuid
 from typing import Any, TypeGuard
 
 import panoptes.providers as _providers
+from panoptes._message_hash import message_hashes
 from panoptes.capture import PROXY_CAPABILITIES
-from panoptes.hermes_hooks import request_fingerprint as hermes_request_fingerprint
 from panoptes.hooks import Identity
 from panoptes.providers.base import (
     SSEParseError,
@@ -48,8 +48,22 @@ def provider_reported_usage(resp_body: Any) -> TypeGuard[dict]:
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class ResponseUsage:
+    counts: dict
+    micros: int | None
+
+
 class AuditWriteError(RuntimeError):
-    """Raised when one or more required audit events could not be persisted."""
+    """Raised when one or more required audit events could not be persisted.
+
+    ``persisted`` holds the ids of the events that were stored anyway, which
+    only a store without atomic batches can leave behind.
+    """
+
+    def __init__(self, message: str, *, persisted: frozenset[str] = frozenset()):
+        super().__init__(message)
+        self.persisted = persisted
 
 
 class ResponseInspectionError(RuntimeError):
@@ -150,6 +164,7 @@ def _parse_sse_response(
     raw: bytes,
     req_format: str,
     *,
+    require_terminal: bool = False,
     path: str | None = None,
 ) -> dict | None:
     """Parse accumulated SSE bytes into a response dict for auditing."""
@@ -157,7 +172,9 @@ def _parse_sse_response(
         return None
     for provider in _providers.REGISTRY:
         if provider.name == req_format:
-            return provider.reassemble_sse(raw, path=path)
+            return provider.reassemble_sse(
+                raw, path=path, require_terminal=require_terminal
+            )
     # Unknown format: try SSE then raw JSON
     events = _parse_sse_events(raw)
     if events:
@@ -188,16 +205,22 @@ def _parse_provider_response(
 
     try:
         if streaming and looks_like_sse:
-            parsed = _parse_sse_response(raw, req_format, path=path)
+            parsed = _parse_sse_response(
+                raw, req_format, path=path, require_terminal=True
+            )
         else:
             decoded = _strict_json_loads(raw)
-            if isinstance(decoded, dict):
+            if (
+                streaming
+                and req_format == "gemini"
+                and isinstance(decoded, (list, dict))
+            ):
+                # Gemini can send JSON chunks without SSE framing.
+                parsed = _parse_sse_response(
+                    raw, req_format, path=path, require_terminal=True
+                )
+            elif isinstance(decoded, dict):
                 parsed = decoded
-            elif streaming and req_format == "gemini" and isinstance(decoded, list):
-                # Gemini's streaming endpoint may return a JSON array unless
-                # ``alt=sse`` was requested. Its provider reassembler validates
-                # and combines that representation.
-                parsed = _parse_sse_response(raw, req_format, path=path)
             else:
                 raise ResponseInspectionError(
                     "provider response must contain a JSON object"
@@ -474,9 +497,7 @@ class AuditEventWriter:
             and isinstance(messages, list)
             and len(messages) <= 1024
         ):
-            req_event["action"]["message_hashes"] = hermes_request_fingerprint(
-                {"request_messages": messages}
-            )["messages"]
+            req_event["action"]["message_hashes"] = message_hashes(messages)
         req_event["outcome"] = {"status": "success"}
         req_event["raw_request"] = _cap_raw(req_body)
         if isinstance(req_event["raw_request"], str) and req_event[
@@ -529,20 +550,21 @@ class AuditEventWriter:
             _providers._UNKNOWN,
         )
 
-    def estimate_cost_micros(
-        self, context: ExchangeContext, status: int, body: dict | None
-    ) -> int | None:
-        """What the response cost in USD micros, or None when unpriced.
-
-        An error reply is not billed. No usage object means no token counts to
-        price: unpriced, not free.
-        """
-        if status >= 400:
-            return 0
-        if self.pricing is None or not provider_reported_usage(body):
-            return None
-        usage = self._provider(context).extract_usage(body)
-        return self.pricing.cost_micros(context.model, usage)
+    def response_usage(
+        self, context: ExchangeContext, upstream_status: int | None, body: dict | None
+    ) -> ResponseUsage:
+        """Read provider counters and price them once for storage and settlement."""
+        if upstream_status is None:
+            return ResponseUsage({}, None)
+        if upstream_status >= 400:
+            return ResponseUsage({}, 0)
+        if not provider_reported_usage(body):
+            return ResponseUsage({}, None)
+        counts = self._provider(context).extract_usage(body)
+        micros = (
+            self.pricing.cost_micros(context.model, counts) if self.pricing else None
+        )
+        return ResponseUsage(counts, micros)
 
     def build_response_events(
         self,
@@ -551,6 +573,7 @@ class AuditEventWriter:
         status: int,
         body: dict | None,
         duration_ms: int,
+        usage: ResponseUsage | None = None,
     ) -> list[dict]:
         """Build response-side audit events (model_response + tool_call)."""
         provider = self._provider(context)
@@ -585,9 +608,10 @@ class AuditEventWriter:
                 "summary": f"Server error HTTP {status}",
             }
 
-        if isinstance(body, dict):
-            resp_event["cost"] = provider.extract_usage(body)
-        micros = self.estimate_cost_micros(context, status, body)
+        if usage is None:
+            usage = self.response_usage(context, status, body)
+        resp_event["cost"] = dict(usage.counts)
+        micros = usage.micros
         if micros is not None and status < 400:
             resp_event["cost"]["estimated_usd"] = micros / 1_000_000
             resp_event["cost"]["pricing_version"] = self.pricing.version
@@ -617,6 +641,7 @@ class AuditEventWriter:
                     "call_id": call_id,
                 }
                 for field in (
+                    "candidate_index",
                     "execution_scope",
                     "provider_item_type",
                     "status",
@@ -704,18 +729,22 @@ class AuditEventWriter:
     def write(self, events: list[dict]) -> None:
         """Persist every event or raise ``AuditWriteError``.
 
-        A batch failure falls back to per-event inserts. Swallowing a fallback
-        failure would make fail-closed enforcement claim evidence exists when it
-        does not, so callers must be able to react to incomplete durability.
+        A store with ``insert_events`` writes the batch atomically, so a
+        failure stored nothing; retrying it event by event would split one
+        exchange's record. A store with only ``insert_event`` writes each event
+        on its own, and the error names those that were stored.
         """
         if not events:
             return
         if hasattr(self.db, "insert_events"):
             try:
                 self.db.insert_events(events)
-                return
-            except Exception:
-                log.exception("Batch write failed — falling back to per-event writes")
+            except Exception as exc:
+                raise AuditWriteError(
+                    f"Failed to persist a batch of {len(events)} audit events"
+                ) from exc
+            return
+        persisted: set[str] = set()
         failures: list[Exception] = []
         for event in events:
             try:
@@ -723,9 +752,12 @@ class AuditEventWriter:
             except Exception as exc:
                 failures.append(exc)
                 log.exception("Failed to write audit event")
+            else:
+                persisted.add(event["event_id"])
         if failures:
             raise AuditWriteError(
-                f"Failed to persist {len(failures)} of {len(events)} audit events"
+                f"Failed to persist {len(failures)} of {len(events)} audit events",
+                persisted=frozenset(persisted),
             ) from failures[0]
 
     def write_events(

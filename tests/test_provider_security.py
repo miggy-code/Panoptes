@@ -647,3 +647,87 @@ def test_gemini_stream_rejects_correlated_tool_rewrites():
             stream,
             path="/v1beta/models/gemini:streamGenerateContent",
         )
+
+
+def test_gemini_stream_keeps_candidates_separate():
+    import json
+
+    chunks = [
+        {
+            "candidates": [
+                {"index": 0, "content": {"parts": [{"text": "first"}]}},
+                {"index": 1, "content": {"parts": [{"text": "second"}]}},
+            ]
+        },
+        {"candidates": [{"index": 1, "finishReason": "MAX_TOKENS"}]},
+        {"candidates": [{"index": 0, "finishReason": "STOP"}]},
+        {"usageMetadata": {"candidatesTokenCount": 6}},
+    ]
+    reply = GeminiProvider().reassemble_sse(
+        json.dumps(chunks).encode(), require_terminal=True
+    )
+    assert [
+        (c["index"], c["content"]["parts"], c["finishReason"])
+        for c in reply["candidates"]
+    ] == [(0, [{"text": "first"}], "STOP"), (1, [{"text": "second"}], "MAX_TOKENS")]
+    assert reply["usageMetadata"] == {"candidatesTokenCount": 6}
+
+
+def test_gemini_result_cannot_settle_another_candidate():
+    candidates = [
+        {"content": {"parts": [{"toolCall": {"toolType": "search", "id": "call"}}]}},
+        {"content": {"parts": [{"toolResponse": {"id": "call", "status": "OK"}}]}},
+    ]
+    with pytest.raises(SSEParseError, match="unpaired"):
+        GeminiProvider().extract_tool_calls({"candidates": candidates})
+
+
+def test_gemini_tool_events_identify_their_candidate():
+    writer = AuditEventWriter(_UnusedDB())
+    _, context = writer.build_request_events(
+        path="/v1beta/models/test:generateContent",
+        method="POST",
+        req_headers={},
+        req_body={"contents": []},
+    )
+    body = {
+        "candidates": [
+            {
+                "index": index,
+                "content": {
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "same",
+                                "name": "lookup",
+                                "args": {"value": value},
+                            }
+                        }
+                    ]
+                },
+            }
+            for index, value in [(1, "second"), (0, "first")]
+        ]
+    }
+    events = writer.build_response_events(context, status=200, body=body, duration_ms=1)
+    actions = [
+        event["action"] for event in events if event["event_type"] == "tool_call"
+    ]
+    assert [(a["candidate_index"], a["parameters"]["value"]) for a in actions] == [
+        (1, "second"),
+        (0, "first"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "kinds",
+    [
+        ["message_stop"],
+        ["message_start", "message_start", "message_stop"],
+        ["message_start", "message_stop", "message_stop"],
+    ],
+)
+def test_anthropic_complete_capture_requires_one_message(kinds):
+    raw = "".join(f'data: {{"type":"{kind}"}}\n\n' for kind in kinds).encode()
+    with pytest.raises(SSEParseError, match="message"):
+        AnthropicProvider().reassemble_sse(raw, require_terminal=True)

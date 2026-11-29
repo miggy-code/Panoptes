@@ -23,6 +23,7 @@ from panoptes._events import (
     AuditWriteError,
     ExchangeContext,
     ResponseInspectionError,
+    ResponseUsage,
     _mark_inspection_failure,
     _parse_provider_response,
 )
@@ -35,7 +36,12 @@ from panoptes._forward import (
     UpstreamReply,
     default_outbound_headers,
 )
-from panoptes._request import ProxyRequest, ProxyRequestError, read_request
+from panoptes._request import (
+    ProxyRequest,
+    ProxyRequestError,
+    read_request,
+    strip_query_credentials,
+)
 from panoptes.hooks import Upstream
 from panoptes.providers.base import SSEParseError
 from panoptes.schema import ValidationError
@@ -79,23 +85,23 @@ class Lifecycle(Protocol):
     records_identity_source: bool  # events say whether a hook set the identity
     drain_seconds: float  # how long to keep reading after the client leaves
 
-    def split_query_credentials(self, raw_path: str) -> tuple[str, tuple[str, ...]]:
-        """The path to route and record, and any credentials taken out of it."""
-
     def admit(self, exchange: ProxyExchange) -> Outbound | None:
         """What to forward, or None when the client has already been answered."""
 
     def note_response(
         self,
         exchange: ProxyExchange,
-        events: list[dict],
-        body: dict | None,
+        recorded: list[dict],
+        usage: ResponseUsage,
         *,
-        status: int,
-        read_in_full: bool,
-        inspected: bool,
+        complete: bool,
     ) -> None:
-        """See the response events before they are written."""
+        """Learn how the response ended, once per relayed exchange.
+
+        ``recorded`` holds only the response events that were stored.
+        ``usage`` is what the provider reported, whether or not it was
+        stored. ``complete`` means the whole body was read and inspected.
+        """
 
     def finish(self, exchange: ProxyExchange) -> None:
         """Settle the exchange, however it ended."""
@@ -110,23 +116,18 @@ class ObservedLifecycle:
     records_identity_source = False
     drain_seconds = 0.0  # a client that leaves ends the relay
 
-    def split_query_credentials(self, raw_path: str) -> tuple[str, tuple[str, ...]]:
-        return raw_path, ()
-
     def admit(self, exchange: ProxyExchange) -> Outbound | None:
         exchange.record_request_intent()
         request = exchange.request
-        return Outbound(default_outbound_headers(request.headers), request.path)
+        return Outbound(default_outbound_headers(request.headers), request.raw_path)
 
     def note_response(
         self,
         exchange: ProxyExchange,
-        events: list[dict],
-        body: dict | None,
+        recorded: list[dict],
+        usage: ResponseUsage,
         *,
-        status: int,
-        read_in_full: bool,
-        inspected: bool,
+        complete: bool,
     ) -> None:
         pass
 
@@ -164,7 +165,7 @@ def serve(config: ProxyConfig, client: ClientConnection, method: str) -> None:
     """Handle one client request through to its settlement."""
     started = time.monotonic()
     lifecycle = config.new_lifecycle()
-    path, query_credentials = lifecycle.split_query_credentials(client.path)
+    path, query_credentials = strip_query_credentials(client.path)
     try:
         request = read_request(
             method=method,
@@ -237,7 +238,7 @@ class ProxyExchange:
         self.lifecycle = lifecycle
         self.started = started
         self.report = ForwardReport()
-        self.request_recorded = False
+        self._stored: set[str] = set()  # ids of this exchange's stored events
         self.outcome: str | None = None
         self.status: int | None = None
 
@@ -256,11 +257,10 @@ class ProxyExchange:
     def record_request_intent(self) -> bool:
         """Make the request durable before it leaves the process."""
         try:
-            self.config.writer.write(self.request_events)
+            self._store(self.request_events)
         except AuditWriteError:
             log.exception("Request-intent audit could not be persisted")
             return False
-        self.request_recorded = True
         return True
 
     def elapsed_ms(self) -> int:
@@ -291,9 +291,11 @@ class ProxyExchange:
                 duration_ms,
                 blocked=True,
             )
-            reply = _withheld(_WITHHELD_AMBIGUOUS)
-        elif not self._record_response(reply, inspection, duration_ms, delivered=False):
-            reply = _withheld(_WITHHELD_INVALID)
+            self._withhold(_WITHHELD_AMBIGUOUS)
+            return
+        if not self._record_response(reply, inspection, duration_ms, delivered=False):
+            self._withhold(_WITHHELD_INVALID)
+            return
         self._settle(reply.status)
         self._deliver(reply)
 
@@ -324,7 +326,7 @@ class ProxyExchange:
     def _inspect(self, reply: UpstreamReply) -> _Inspection:
         if reply.truncated:
             return _Inspection(error=_STREAM_NOT_INSPECTED)
-        if not reply.body:
+        if not reply.body and reply.status >= 400:
             return _Inspection()
         try:
             return _Inspection(
@@ -334,6 +336,10 @@ class ProxyExchange:
             return _Inspection(error=str(exc), ambiguous=True)
         except ResponseInspectionError as exc:
             return _Inspection(error=str(exc))
+        except Exception as exc:
+            # A parser bug must not erase the record of a reply that was seen.
+            log.exception("Response inspection failed unexpectedly")
+            return _Inspection(error=f"Response inspection failed: {exc}")
 
     def _record_response(
         self,
@@ -347,11 +353,17 @@ class ProxyExchange:
 
         Invalid events leave a failure record instead: blocked when the reply
         has not been ``delivered`` (the caller then withholds it), incomplete
-        when it has.
+        when it has. The provider's usage survives either way.
         """
+        writer = self.config.writer
+        usage = self._unread_usage()
         try:
-            events = self.config.writer.build_response_events(
+            usage = writer.response_usage(
+                self.context, self.report.upstream_status, inspection.body
+            )
+            events = writer.build_response_events(
                 self.context,
+                usage=usage,
                 status=reply.status,
                 body=inspection.body,
                 duration_ms=duration_ms,
@@ -360,19 +372,15 @@ class ProxyExchange:
                 _mark_inspection_failure(
                     events, inspection.error, blocked=False, truncated=reply.truncated
                 )
-            self.lifecycle.note_response(
-                self,
-                events,
-                inspection.body,
-                status=reply.status,
-                read_in_full=not reply.truncated,
-                inspected=inspection.error is None,
-            )
         except ValidationError as exc:
             message = _INVALID_AFTER_DELIVERY if delivered else _WITHHELD_INVALID
             log.warning("%s: %s", message, exc)
             self._record_failure(
-                f"{message}: {exc}", reply.status, duration_ms, blocked=not delivered
+                f"{message}: {exc}",
+                reply.status,
+                duration_ms,
+                blocked=not delivered,
+                usage=usage,
             )
             return False
         except Exception as exc:
@@ -385,9 +393,15 @@ class ProxyExchange:
                 reply.status,
                 duration_ms,
                 blocked=False,
+                usage=usage,
             )
             return True
-        self._write(events)
+        self.lifecycle.note_response(
+            self,
+            self._write(events),
+            usage,
+            complete=not reply.truncated and inspection.error is None,
+        )
         return True
 
     def _record_failure(
@@ -398,33 +412,55 @@ class ProxyExchange:
         *,
         blocked: bool,
         truncated: bool = False,
+        usage: ResponseUsage | None = None,
     ) -> None:
         """Record a response Panoptes could not inspect or did not deliver."""
+        if usage is None:
+            usage = self._unread_usage()
+        recorded: list[dict] = []
         try:
             events = self.config.writer.build_response_events(
-                self.context, status=status, body=None, duration_ms=duration_ms
+                self.context,
+                status=status,
+                body=None,
+                duration_ms=duration_ms,
+                usage=usage,
             )
             _mark_inspection_failure(
                 events, message, blocked=blocked, truncated=truncated
             )
         except Exception:
             log.exception("Could not build the response failure record")
-            return
-        self._write(events)
+        else:
+            recorded = self._write(events)
+        self.lifecycle.note_response(self, recorded, usage, complete=False)
 
-    def _write(self, response_events: list[dict]) -> None:
-        """Write response events, with the request's if they are not stored yet."""
-        events = (
-            response_events
-            if self.request_recorded
-            else self.request_events + response_events
+    def _unread_usage(self) -> ResponseUsage:
+        """The usage of a reply whose body Panoptes did not read."""
+        return self.config.writer.response_usage(
+            self.context, self.report.upstream_status, None
         )
+
+    def _write(self, response_events: list[dict]) -> list[dict]:
+        """Write response events, with any request events not stored yet.
+
+        Returns the response events that were stored.
+        """
         try:
-            self.config.writer.write(events)
+            self._store(self.request_events + response_events)
         except AuditWriteError:
             log.exception("Response audit could not be persisted")
-            return
-        self.request_recorded = True
+        return [e for e in response_events if e["event_id"] in self._stored]
+
+    def _store(self, events: list[dict]) -> None:
+        """Write the events not stored yet; remember the ones that were."""
+        pending = [e for e in events if e["event_id"] not in self._stored]
+        try:
+            self.config.writer.write(pending)
+        except AuditWriteError as exc:
+            self._stored |= exc.persisted
+            raise
+        self._stored.update(e["event_id"] for e in pending)
 
     def _refuse_oversized(self, exc: UpstreamBodyTooLarge) -> None:
         message = (
@@ -443,15 +479,31 @@ class ProxyExchange:
             "inspection_error": True,
             "response_too_large": True,
         }
-        self._settle(502)
+        self._settle(502, usable=False)
         self._deliver(
             UpstreamReply(
                 502, {"content-type": "application/json"}, json.dumps(payload).encode()
             )
         )
 
-    def _settle(self, status: int) -> None:
-        self.outcome = "upstream_error" if self.report.upstream_error else "forwarded"
+    def _withhold(self, message: str) -> None:
+        """Answer 502 instead of a reply the audit could not stand behind."""
+        self._settle(502, usable=False)
+        self._deliver(
+            UpstreamReply(
+                502,
+                {
+                    "content-type": "application/json",
+                    "x-panoptes-inspection-blocked": "true",
+                },
+                json.dumps({"error": message, "inspection_error": True}).encode(),
+            )
+        )
+
+    def _settle(self, status: int, *, usable: bool = True) -> None:
+        """Say how the exchange ended. A reply Panoptes withheld is not usable."""
+        relayed = usable and not self.report.upstream_error
+        self.outcome = "forwarded" if relayed else "upstream_error"
         self.status = status
 
     def _deliver(self, reply: UpstreamReply) -> None:
@@ -463,11 +515,3 @@ class ProxyExchange:
             log.warning(
                 "Client disconnected before the %s reply was written", reply.status
             )
-
-
-def _withheld(message: str) -> UpstreamReply:
-    return UpstreamReply(
-        502,
-        {"content-type": "application/json", "x-panoptes-inspection-blocked": "true"},
-        json.dumps({"error": message, "inspection_error": True}).encode(),
-    )

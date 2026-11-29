@@ -27,14 +27,6 @@ from panoptes.schema import (
 )
 
 
-def _assert_validation_error(fn):
-    try:
-        fn()
-    except ValidationError:
-        return
-    raise AssertionError("Expected ValidationError")
-
-
 def test_redaction_recognizes_sensitive_keys_and_preserves_safe_fields():
     sensitive = {
         key: "private value"
@@ -73,135 +65,36 @@ def test_redaction_recognizes_sensitive_keys_and_preserves_safe_fields():
     }
 
 
-# ── DATA_ACCESS_CLASSIFIERS / _derive_data_accessed ───────────────────────────
-
-
-def test_derive_prod_tag():
-    """Commands/paths containing 'prod' or 'production' get the 'prod' tag."""
-
-    action = {
-        "tool_name": "bash",
-        "parameters": {"command": "ssh admin@prod.example.com"},
-        "target": None,
-        "data_accessed": [],
+@pytest.mark.parametrize(
+    "action, expected",
+    [
+        (
+            {"parameters": {"command": "kubectl get pods -n prod -l env=prod"}},
+            ["infra", "prod"],
+        ),
+        ({"parameters": {"path": "/etc/production/config.yaml"}}, ["prod"]),
+        ({"parameters": {"command": "psql -U admin"}}, ["database"]),
+        ({"parameters": {"command": "curl https://example.com"}}, ["network"]),
+        ({"target": "/prod/id_rsa"}, ["prod", "secrets"]),
+        ({"parameters": {"path": ".env"}}, ["secrets"]),
+        ({"parameters": {"content": "x" * 20_000 + " /etc/shadow"}}, ["secrets"]),
+        ({"parameters": {"production_credentials": "value"}}, ["prod", "secrets"]),
+    ],
+)
+def test_normalization_classifies_tool_access(action, expected):
+    event = {
+        "agent": {"type": "hermes", "session_id": "s1"},
+        "event_type": "tool_call",
+        "action": {"tool_name": "bash", **action},
+        "outcome": {"status": "pending"},
     }
-    tags = _derive_data_accessed(action, "tool_call")
-    assert "prod" in tags, f"Expected 'prod' tag, got {tags}"
-
-    # 'production' variant
-    action2 = {
-        "tool_name": "Read",
-        "parameters": {"file_path": "/etc/production/config.yaml"},
-        "target": None,
-        "data_accessed": [],
-    }
-    tags2 = _derive_data_accessed(action2, "tool_call")
-    assert "prod" in tags2, f"Expected 'prod' from 'production', got {tags2}"
+    assert normalize_event(event)["action"]["data_accessed"] == expected
 
 
-def test_derive_infra_tag():
-    """kubectl, helm, terraform, and gcloud commands get the 'infra' tag."""
-
-    for cmd, tool in [
-        ("kubectl get pods -n prod", "kubectl"),
-        ("helm upgrade --install myapp ./chart", "helm"),
-        ("terraform apply", "terraform"),
-        ("gcloud compute instances list", "gcloud"),
-    ]:
-        action = {
-            "tool_name": "bash",
-            "parameters": {"command": cmd},
-            "target": None,
-            "data_accessed": [],
-        }
-        tags = _derive_data_accessed(action, "tool_call")
-        assert "infra" in tags, (
-            f"Expected 'infra' from '{tool}' command, got {tags} for cmd={cmd!r}"
-        )
-
-
-def test_derive_kubectl_prod_gets_both_tags():
-    """kubectl command with /prod/ path yields both 'infra' and 'prod' tags."""
-
-    action = {
-        "tool_name": "bash",
-        "parameters": {"command": "kubectl apply -f /prod/deployment.yaml"},
-        "target": None,
-        "data_accessed": [],
-    }
-    tags = _derive_data_accessed(action, "tool_call")
-    assert "prod" in tags, f"Expected 'prod' tag, got {tags}"
-    assert "infra" in tags, f"Expected 'infra' tag, got {tags}"
-
-
-def test_derive_secrets_tag():
-    """References to credential files get the 'secrets' tag."""
-
-    for path in [
-        ".env",
-        "id_rsa",
-        "server.pem",
-        "private.key",
-        "/etc/passwd",
-        "/etc/shadow",
-    ]:
-        action = {
-            "tool_name": "Read",
-            "parameters": {"file_path": path},
-            "target": None,
-            "data_accessed": [],
-        }
-        tags = _derive_data_accessed(action, "tool_call")
-        assert "secrets" in tags, f"Expected 'secrets' from path {path!r}, got {tags}"
-
-
-def test_derive_database_tag():
-    """Database CLI commands get the 'database' tag."""
-
-    for cmd in [
-        "psql -U admin prod_db",
-        "mysql -h db.internal orders",
-        "redis-cli ping",
-    ]:
-        action = {
-            "tool_name": "bash",
-            "parameters": {"command": cmd},
-            "target": None,
-            "data_accessed": [],
-        }
-        tags = _derive_data_accessed(action, "tool_call")
-        assert "database" in tags, f"Expected 'database' from cmd {cmd!r}, got {tags}"
-
-
-def test_derive_network_tag():
-    """curl/wget commands and HTTP URLs get the 'network' tag."""
-
-    for s in ["curl https://api.example.com/v1", "wget http://example.com/file.tar.gz"]:
-        action = {
-            "tool_name": "bash",
-            "parameters": {"command": s},
-            "target": None,
-            "data_accessed": [],
-        }
-        tags = _derive_data_accessed(action, "tool_call")
-        assert "network" in tags, f"Expected 'network' from {s!r}, got {tags}"
-
-
-def test_derive_skips_model_events_but_preserves_action_evidence_records():
-    """Prompts stay unclassified; action-derived decision evidence does not."""
-
-    action = {
-        "tool_name": None,
-        "parameters": {"message": "kubectl apply to prod"},
-        "target": None,
-        "data_accessed": [],
-    }
-    for et in ("model_request", "model_response"):
-        tags = _derive_data_accessed(action, et)
-        assert tags == [], f"Expected no tags for event_type={et!r}, got {tags}"
-
-    for et in ("decision_point", "policy_violation"):
-        assert _derive_data_accessed(action, et) == ["infra", "prod"]
+@pytest.mark.parametrize("event_type", ["decision_point", "policy_violation"])
+def test_legacy_action_evidence_keeps_access_tags(event_type):
+    action = {"parameters": {"command": "kubectl apply to prod"}}
+    assert _derive_data_accessed(action, event_type) == ["infra", "prod"]
 
 
 def test_derive_unions_declared_and_authoritative_tags():
@@ -224,156 +117,25 @@ def test_derive_unions_declared_and_authoritative_tags():
     assert norm["action"]["data_accessed"] == ["custom_tag", "infra", "prod"]
 
 
-def test_derive_tags_sorted_deduped():
-    """Derived tags are sorted and deduplicated."""
-
-    # Command that matches prod twice (word "prod" appears twice)
-    action = {
-        "tool_name": "bash",
-        "parameters": {"command": "kubectl apply -f /prod/app.yaml --namespace prod"},
-        "target": None,
-        "data_accessed": [],
-    }
-    tags = _derive_data_accessed(action, "tool_call")
-    # No duplicates
-    assert len(tags) == len(set(tags)), f"Tags should be deduplicated: {tags}"
-    # Sorted
-    assert tags == sorted(tags), f"Tags should be sorted: {tags}"
+@pytest.mark.parametrize(
+    "action, expected",
+    [
+        ({"call_id": "call-1", "target": "config.yaml"}, "call-1"),
+        ({"target": "config.yaml"}, ""),
+        ({}, ""),
+    ],
+)
+def test_only_explicit_call_ids_are_indexed(action, expected):
+    assert extract_index_fields({"action": action})["call_id"] == expected
 
 
-def test_derive_target_scanned():
-    """action.target is included in the classifier scan."""
-
-    action = {
-        "tool_name": "bash",
-        "parameters": {},
-        "target": "/prod/secrets/id_rsa",
-        "data_accessed": [],
-    }
-    tags = _derive_data_accessed(action, "tool_call")
-    assert "prod" in tags, f"Expected 'prod' from target, got {tags}"
-    assert "secrets" in tags, f"Expected 'secrets' from target, got {tags}"
-
-
-def test_derive_scans_large_strings():
-    """Security classification must not disappear above an arbitrary size."""
-
-    big_str = "x" * 20_000 + " /etc/shadow"
-    action = {
-        "tool_name": "bash",
-        "parameters": {"content": big_str},
-        "target": None,
-        "data_accessed": [],
-    }
-    tags = _derive_data_accessed(action, "tool_call")
-    assert "secrets" in tags
-
-
-def test_derive_scans_parameter_keys():
-    """Structured resource names in dictionary keys are security-relevant."""
-    action = {
-        "tool_name": "write",
-        "parameters": {"production_credentials": "value"},
-        "target": None,
-        "data_accessed": [],
-    }
-    tags = _derive_data_accessed(action, "tool_call")
-    assert "prod" in tags
-    assert "secrets" in tags
-
-
-# ── extract_index_fields: call_id ─────────────────────────────────────────────
-
-
-def test_extract_call_id_explicit():
-    """extract_index_fields uses action.call_id when present."""
-
-    event = {
-        "agent": {"type": "hermes", "session_id": "s1", "run_id": "r1"},
-        "event_type": "tool_call",
-        "action": {
-            "tool_name": "bash",
-            "parameters": {},
-            "target": "some-target",
-            "call_id": "explicit-call-001",
-            "data_accessed": [],
-        },
-    }
-    flat = extract_index_fields(event)
-    assert flat["call_id"] == "explicit-call-001", (
-        f"Expected explicit call_id, got {flat['call_id']!r}"
-    )
-
-
-def test_extract_call_id_does_not_use_target():
-    """Resource targets are not idempotency keys."""
-
-    event = {
-        "agent": {"type": "hermes", "session_id": "s1", "run_id": "r1"},
-        "event_type": "tool_call",
-        "action": {
-            "tool_name": "bash",
-            "parameters": {},
-            "target": "/etc/app/config.yaml",
-            "call_id": None,
-            "data_accessed": [],
-        },
-    }
-    flat = extract_index_fields(event)
-    assert flat["call_id"] == ""
-
-
-def test_extract_call_id_empty_when_neither():
-    """extract_index_fields returns empty string when both call_id and target absent."""
-
-    event = {
-        "agent": {"type": "hermes", "session_id": "s1", "run_id": "r1"},
-        "event_type": "model_request",
-        "action": {
-            "tool_name": None,
-            "parameters": {},
-            "target": None,
-            "call_id": None,
-            "data_accessed": [],
-        },
-    }
-    flat = extract_index_fields(event)
-    assert flat["call_id"] == "", (
-        f"Expected empty string when neither call_id nor target, got {flat['call_id']!r}"
-    )
-
-
-# ── normalize_event: end-to-end data_accessed derivation ─────────────────────
-
-
-def test_normalize_derives_data_accessed():
-    """normalize_event auto-populates data_accessed for tool events."""
-
-    raw = {
-        "agent": {"type": "hermes", "session_id": "s1", "run_id": "r1"},
-        "event_type": "tool_call",
-        "action": {
-            "tool_name": "bash",
-            "parameters": {"command": "kubectl apply -f /prod/deployment.yaml"},
-            "data_accessed": [],
-        },
-        "outcome": {"status": "success"},
-        "context": {},
-    }
-    norm = normalize_event(raw)
-
-    da = norm["action"]["data_accessed"]
-    assert "prod" in da, f"Expected 'prod' derived, got {da}"
-    assert "infra" in da, f"Expected 'infra' derived, got {da}"
-    assert da == sorted(set(da)), f"data_accessed should be sorted+deduped: {da}"
-
-
-def test_normalize_no_derive_for_model_events():
+@pytest.mark.parametrize("event_type", ["model_request", "model_response"])
+def test_normalize_no_derive_for_model_events(event_type):
     """normalize_event does NOT derive data_accessed for model_request/response."""
 
     raw = {
         "agent": {"type": "hermes", "session_id": "s1", "run_id": "r1"},
-        "event_type": "model_request",
+        "event_type": event_type,
         "action": {
             "tool_name": None,
             "parameters": {"message": "kubectl apply -f /prod/deployment.yaml"},
@@ -382,6 +144,7 @@ def test_normalize_no_derive_for_model_events():
         "outcome": {"status": "success"},
         "context": {},
     }
+    assert _derive_data_accessed(raw["action"], event_type) == []
     norm = normalize_event(raw)
     assert norm["action"]["data_accessed"] == [], (
         f"model_request should not derive data_accessed, got {norm['action']['data_accessed']}"
@@ -757,7 +520,8 @@ def test_agentgate_agent_type_is_current_schema_only():
     assert normalized["agent"]["type"] == "agentgate"
 
     legacy = dict(event, context={"schema_version": 3})
-    _assert_validation_error(lambda: validate_event(normalize_event(legacy)))
+    with pytest.raises(ValidationError):
+        validate_event(normalize_event(legacy))
 
 
 def test_agent_step_derives_visibility_tags_and_requires_tool_identity():
@@ -891,17 +655,16 @@ def test_capture_core_field_types_and_event_names_are_validated():
     ]
 
     for invalid_capture in invalid_captures:
-        _assert_validation_error(
-            lambda capture=invalid_capture: normalize_event(
+        with pytest.raises(ValidationError):
+            normalize_event(
                 {
                     "agent": {"type": "hermes", "session_id": "s1", "run_id": "r1"},
                     "event_type": "decision_point",
                     "action": {},
                     "outcome": {"status": "success"},
-                    "context": {"capture": capture},
+                    "context": {"capture": invalid_capture},
                 }
             )
-        )
 
 
 def test_secret_shaped_structural_identifiers_are_rejected_before_redaction():
@@ -944,16 +707,11 @@ def test_secret_shaped_structural_identifiers_are_rejected_before_redaction():
     ]
 
     for invalid_event in invalid_events:
-        _assert_validation_error(lambda event=invalid_event: normalize_event(event))
+        with pytest.raises(ValidationError):
+            normalize_event(invalid_event)
 
-    _assert_validation_error(
-        lambda: validate_event(
-            {
-                **base,
-                "event_id": "[REDACTED]",
-            }
-        )
-    )
+    with pytest.raises(ValidationError):
+        validate_event({**base, "event_id": "[REDACTED]"})
 
 
 def test_validated_structural_identifiers_survive_normalization_unchanged():

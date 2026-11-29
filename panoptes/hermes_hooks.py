@@ -3,10 +3,11 @@
 Hermes lifecycle hooks are host-reported observations, not proof of execution.
 """
 
-import hashlib
 import json
 import os
 from urllib.request import Request, urlopen
+
+from ._message_hash import message_hashes
 
 HOOKS = {
     "on_session_start": "agent:start",
@@ -64,19 +65,10 @@ class LegacyHooks:
 
 
 def request_fingerprint(data):
-    messages = data.get("request_messages") or []
-    history = [
-        m
-        for m in messages
-        if isinstance(m, dict) and m.get("role") not in ("system", "developer")
-    ]
     result = {
         k: data.get(k) for k in ("session_id", "turn_id", "api_request_id", "model")
     }
-    result["messages"] = [
-        hashlib.sha256(json.dumps(m, sort_keys=True).encode()).hexdigest()[:16]
-        for m in history
-    ]
+    result["messages"] = message_hashes(data.get("request_messages") or [])
     return result
 
 

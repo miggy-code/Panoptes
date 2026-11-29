@@ -2205,6 +2205,57 @@ class AuditDB:
 
     # ── Statistics ────────────────────────────────────────────────────────
 
+    def unfinished_exchanges(self, *, before: str, limit: int = 100) -> dict[str, Any]:
+        """Proxy exchanges with a request record and no response record.
+
+        A finished exchange has a ``model_response``, a failure record
+        included. One refused before forwarding has a blocked
+        ``model_request``. Anything else was cut short (a crash, a stop past
+        its grace period, a failed write) or is still running, so only
+        requests written before ``before`` (ISO8601) are checked. Events
+        without an ``attributes.exchange_id`` are never matched.
+
+        Returns ``{"matching_count": n, "events": [...]}``: the newest
+        ``limit`` of the ``n`` matching ``model_request`` events.
+        """
+        limit = _validate_page_value(limit, "limit", minimum=1, maximum=MAX_QUERY_LIMIT)
+        if "attributes" not in self._existing_columns:
+            return {"matching_count": 0, "events": []}  # written before v5
+        # One pass over requests and responses, grouped by exchange: it needs
+        # no index, so it is as fast on a read-only or older file.
+        exchange_id = "json_extract(attributes, '$.exchange_id')"
+        sql = f"""
+            WITH unfinished AS (
+                SELECT MAX(CASE WHEN event_type = 'model_request'
+                                THEN rowid END) AS request_rowid
+                FROM events
+                WHERE {exchange_id} IS NOT NULL
+                  AND (
+                      event_type = 'model_response'
+                      OR (
+                          event_type = 'model_request'
+                          AND timestamp < ?
+                          AND COALESCE(json_extract(outcome, '$.status'), '')
+                              != 'blocked'
+                      )
+                  )
+                GROUP BY {exchange_id}
+                HAVING COUNT(CASE WHEN event_type = 'model_response'
+                                  THEN 1 END) = 0
+            )
+            SELECT {self._select_cols}, COUNT(*) OVER () AS matching_count
+            FROM events
+            WHERE rowid IN (SELECT request_rowid FROM unfinished)
+            ORDER BY timestamp DESC, rowid DESC
+            LIMIT ?
+        """
+        with self._connection() as conn:
+            rows = conn.execute(sql, (before, limit)).fetchall()
+        return {
+            "matching_count": rows[0]["matching_count"] if rows else 0,
+            "events": [_row_to_event(row) for row in rows],
+        }
+
     def get_stats(self) -> dict[str, Any]:
         """Return aggregate statistics about stored events."""
         with self._connection() as conn:

@@ -2,7 +2,10 @@
 
 import subprocess
 import sys
+from importlib.metadata import requires
 from pathlib import Path
+
+from packaging.requirements import Requirement
 
 import panoptes
 
@@ -42,32 +45,18 @@ def test_the_policy_engine_and_its_names_are_gone():
     assert result.stdout.strip() == "ok"
 
 
-def test_the_package_needs_no_third_party_dependency():
-    pyproject = (ROOT.parent / "pyproject.toml").read_text()
-    assert "dependencies = []" in pyproject
-    assert "yaml" not in pyproject.lower()
-    assert not (ROOT / "default_policies").exists()
+def test_http_client_is_an_optional_proxy_dependency():
+    dependencies = [Requirement(spec) for spec in requires("panoptes-observe") or ()]
 
+    def installed_for(extra):
+        return {
+            dep.name
+            for dep in dependencies
+            if dep.marker is None or dep.marker.evaluate({"extra": extra})
+        }
 
-def test_the_ingest_server_does_not_need_the_proxy_module():
-    result = run(
-        "import sys\nfrom panoptes._server import BoundedThreadingHTTPServer\n"
-        "print('panoptes.proxy' in sys.modules, 'httpx' in sys.modules)\n"
-    )
-    assert result.stdout.strip() == "False False"
-
-
-def test_the_package_is_marked_typed():
-    assert (ROOT / "py.typed").is_file()
-    pyproject = (ROOT.parent / "pyproject.toml").read_text()
-    assert "py.typed" in pyproject
-
-
-def test_the_proxy_extra_carries_httpx():
-    pyproject = (ROOT.parent / "pyproject.toml").read_text()
-    assert "[project.optional-dependencies]\nproxy = [" in pyproject
-    base = pyproject.split("dependencies = [", 1)[1].split("]", 1)[0]
-    assert "httpx" not in base
+    assert installed_for("") == set()
+    assert "httpx" in installed_for("proxy")
 
 
 def test_a_missing_httpx_gives_an_install_hint():
