@@ -49,6 +49,15 @@ All notable changes to Panoptes are recorded here. Releases follow
 - Every proxy error reply is JSON. An unexpected request-parsing error used to
   get the standard library's HTML page.
 
+### Breaking
+
+- **`AuditEventWriter.write_events` and `panoptes.hooks.copy_events` are
+  removed, with no deprecation period.** `write_events` shipped in 0.1.0 and
+  `copy_events` in 0.2.0. `AuditEventWriter` can be imported from
+  `panoptes.proxy`. Nothing in Panoptes called either name. Replace
+  `write_events` with `build_request_events`, `build_response_events` and
+  `write`. Replace `copy_events` with `copy.deepcopy`.
+
 ### Fixed
 
 - **A request whose audit events cannot be built is refused.** An unexpected
@@ -73,8 +82,6 @@ All notable changes to Panoptes are recorded here. Releases follow
 
 ### Development
 
-- Removed unused internals: `AuditEventWriter.write_events`, `hooks.copy_events`
-  and the unread `AuditDB._chain` attribute.
 - Manage contributor tooling with uv. Dev and release tools are PEP 735
   dependency groups pinned in `uv.lock`, and CI installs with
   `uv sync --locked`. The `dev` and `release` extras are removed; users install
