@@ -6,11 +6,15 @@ import json
 import stat
 import subprocess
 import sys
+import threading
 
+import httpx
 import pytest
 
 import panoptes.install_hermes_plugin as installer
-from panoptes._message_hash import message_hashes
+from panoptes.db import AuditDB
+from panoptes.hermes_ingest import make_server
+from panoptes.proxy import ProxyServer
 
 
 def test_installer_writes_private_files_atomically(tmp_path, monkeypatch):
@@ -109,31 +113,104 @@ def test_installer_rejects_modern_entrypoint_symlink(tmp_path, monkeypatch):
     assert target.read_text() == "unchanged"
 
 
-def test_installed_hooks_run_without_the_panoptes_package(tmp_path, monkeypatch):
-    """A sink-mode plugin loads with only the standard library available.
-
-    Its message hashes must match the proxy's, so the two records join.
-    """
+def test_installed_hermes_hook_hashes_match_persisted_proxy_request(
+    tmp_path, monkeypatch, upstream
+):
     plugin_dir = tmp_path / "plugins" / "panoptes"
     monkeypatch.setattr(installer, "get_plugin_dir", lambda: plugin_dir)
     assert installer.install()
+
     messages = [
         {"role": "system", "content": "rules"},
         {"role": "user", "content": "hello"},
     ]
-    script = (
-        "import json, sys\n"
-        f"sys.path.insert(0, {str(plugin_dir.parent)!r})\n"
-        "from panoptes.hermes_hooks import request_fingerprint\n"
-        "print(json.dumps(request_fingerprint(json.load(sys.stdin))))\n"
+    changed = [messages[0], {"role": "user", "content": "goodbye"}]
+    db_path = tmp_path / "audit.db"
+    journal = tmp_path / "hermes.jsonl"
+    sink = make_server(("127.0.0.1", 0), db_path, journal)
+    thread = threading.Thread(target=sink.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv(
+        "PANOPTES_HERMES_SINK", f"http://127.0.0.1:{sink.server_port}/lifecycle"
     )
-    # -S drops site-packages, so the installed panoptes package is out of reach.
-    result = subprocess.run(
-        [sys.executable, "-I", "-S", "-c", script],
-        input=json.dumps({"request_messages": messages}),
-        capture_output=True,
-        text=True,
-        check=True,
+
+    script = f"""
+import json, sys
+sys.path.insert(0, {str(plugin_dir.parent)!r})
+from panoptes import register
+
+class Context:
+    hooks = {{}}
+
+    def register_hook(self, name, callback):
+        self.hooks[name] = callback
+
+ctx = Context()
+register(ctx)
+ctx.hooks["pre_api_request"](session_id="hermes", request_messages=json.load(sys.stdin))
+"""
+    try:
+        # The installed plugin runs with only the standard library available.
+        subprocess.run(
+            [sys.executable, "-I", "-S", "-c", script],
+            input=json.dumps(messages),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+    finally:
+        sink.shutdown()
+        thread.join()
+        sink.server_close()
+
+    upstream.mode = "raw"
+    upstream.raw = (
+        200,
+        [("Content-Type", "application/json")],
+        json.dumps(
+            {
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "model": "gpt-test",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "response"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+        ).encode(),
     )
-    assert json.loads(result.stdout)["messages"] == message_hashes(messages)
-    assert len(message_hashes(messages)) == 1
+    proxy = ProxyServer(port=0, db_path=str(db_path))
+    try:
+        url = f"http://127.0.0.1:{proxy.start()}/v1/chat/completions"
+        with httpx.Client(trust_env=False, timeout=5) as client:
+            assert (
+                client.post(
+                    url, json=dict(model="gpt-test", messages=messages)
+                ).status_code
+                == 200
+            )
+            assert (
+                client.post(
+                    url, json=dict(model="gpt-test", messages=changed)
+                ).status_code
+                == 200
+            )
+    finally:
+        proxy.stop()
+
+    hook = json.loads(journal.read_text())
+    assert hook["hook"] == "pre_api_request"
+    hermes_hashes = hook["data"]["messages"]
+    assert len(hermes_hashes) == 1 and len(hermes_hashes[0]) == 16
+    db = AuditDB.open_readonly(str(db_path))
+    try:
+        original, modified = db.iter_events(event_type="model_request")
+    finally:
+        db.close()
+    assert original["action"]["message_hashes"] == hermes_hashes
+    assert modified["action"]["message_hashes"] != hermes_hashes
+    assert len(modified["action"]["message_hashes"]) == 1
