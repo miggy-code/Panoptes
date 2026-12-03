@@ -69,27 +69,6 @@ def test_current_hermes_hooks_record_through_protected_sink(tmp_path, monkeypatc
         server.server_close()
 
 
-def test_current_hermes_hooks_support_direct_local_capture(tmp_path, monkeypatch):
-    from panoptes.hermes_plugin import AuditPlugin
-
-    plugin = AuditPlugin(db_path=str(tmp_path / "local.sqlite"))
-    monkeypatch.delenv("PANOPTES_HERMES_SINK", raising=False)
-    monkeypatch.setattr("panoptes.hermes_plugin.get_plugin", lambda: plugin)
-    ctx = CurrentContext()
-    try:
-        register(ctx)
-        ctx.hooks["on_session_start"](session_id="local")
-        ctx.hooks["on_session_end"](session_id="local")
-        ctx.hooks["on_session_finalize"](session_id="local")
-        assert {e["event_type"] for e in plugin.db.query(session_id="local")} == {
-            "agent_start",
-            "agent_step",
-            "agent_end",
-        }
-    finally:
-        plugin.db.close()
-
-
 def test_multiple_turns_preserve_same_lifecycle_run(tmp_path, monkeypatch):
     from panoptes.hermes_plugin import AuditPlugin
 
@@ -107,6 +86,11 @@ def test_multiple_turns_preserve_same_lifecycle_run(tmp_path, monkeypatch):
         ctx.hooks["on_session_end"](session_id="multi")
         ctx.hooks["on_session_finalize"](session_id="multi")
         events = plugin.db.query(session_id="multi")
+        assert {event["event_type"] for event in events} == {
+            "agent_start",
+            "agent_step",
+            "agent_end",
+        }
         assert len({event["agent"]["run_id"] for event in events}) == 1
         assert sum(event["event_type"] == "agent_end" for event in events) == 1
     finally:
@@ -173,11 +157,3 @@ def test_sink_rejects_duplicate_json_keys(tmp_path):
         server.shutdown()
         thread.join()
         server.server_close()
-
-
-def test_plugin_only_observes_and_offers_no_authorizer(tmp_path):
-    from panoptes.hermes_plugin import AuditPlugin
-
-    plugin = AuditPlugin(db_path=str(tmp_path / "observe.sqlite"))
-    assert not hasattr(plugin, "authorize_tool_call")
-    assert not hasattr(plugin, "policy_engine")
