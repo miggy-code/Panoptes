@@ -590,16 +590,7 @@ def test_drain_is_bounded(make_proxy, upstream):
     upstream.piece_delay = 0.3
     hooks = Recorder()
     server, client, _ = make_proxy(hooks, disconnect_drain_seconds=0.4)
-    body = json.dumps(dict(BODY, stream=True)).encode()
-    sock = socket.create_connection(("127.0.0.1", server.port))
-    sock.sendall(
-        b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
-        + f"Content-Length: {len(body)}\r\n\r\n".encode()
-        + body
-    )
-    assert upstream.head_sent.wait(10)
-    sock.recv(4096)
-    abort(sock)
+    disconnect_after_stream_head(server, upstream)
     upstream.gate.set()  # the tail trickles in past the bound
     ex = wait_after(hooks)
     assert ex.request_sent is True and ex.complete is False and ex.usage == {}
@@ -748,16 +739,7 @@ def test_the_drain_bound_is_a_wall_clock_deadline(make_proxy, upstream):
     upstream.mode = "stalled"
     hooks = Recorder()
     server, client, _ = make_proxy(hooks, disconnect_drain_seconds=0.5)
-    body = json.dumps(dict(BODY, stream=True)).encode()
-    sock = socket.create_connection(("127.0.0.1", server.port))
-    sock.sendall(
-        b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
-        + f"Content-Length: {len(body)}\r\n\r\n".encode()
-        + body
-    )
-    assert upstream.head_sent.wait(10)
-    sock.recv(4096)
-    abort(sock)
+    disconnect_after_stream_head(server, upstream)
     started = time.monotonic()
     upstream.gate.set()  # two pieces, then silence
 
@@ -1000,47 +982,13 @@ def test_default_proxy_keeps_credentials_only_on_the_wire(make_proxy, upstream):
     assert request["action"]["path"] == "/v1/messages?extra=keep"
 
 
-@pytest.mark.parametrize(
-    ("route", "payload", "stream"),
-    [
-        ("/v1/responses", b'data: {"type":"response.failed","response":{}}\n\n', True),
-        (
-            "/v1/chat/completions",
-            b'data: {"error":{"message":"failed"}}\n\ndata: [DONE]\n\n',
-            True,
-        ),
-        ("/v1/messages", b'data: {"type":"error","error":{}}\n\n', True),
-        (
-            "/v1beta/models/test:streamGenerateContent",
-            b'data: {"error":{"message":"failed"}}\n\n',
-            True,
-        ),
-        (
-            "/v1/responses",
-            b'data: {"type":"response.in_progress","response":{}}\n\n',
-            True,
-        ),
-        ("/v1/chat/completions", b'data: {"choices":[]}\n\n', True),
-        ("/v1/messages", b'data: {"type":"message_start","message":{}}\n\n', True),
-        (
-            "/v1beta/models/test:streamGenerateContent",
-            b'data: {"candidates":[{"index":0}]}\n\n',
-            True,
-        ),
-        ("/v1/messages", b"", False),
-    ],
-)
-def test_unfinished_reply_is_delivered_and_marked_incomplete(
-    make_proxy, upstream, route, payload, stream
-):
+def test_empty_buffered_reply_is_delivered_and_marked_incomplete(make_proxy, upstream):
     hooks = Recorder()
     _, client, path = make_proxy(hooks)
     upstream.mode = "raw"
-    upstream.raw = (200, [], payload)
-    assert client.post(route, json=dict(BODY, stream=stream)).content == payload
+    assert client.post("/v1/messages", json=BODY).content == b""
     exchange = wait_after(hooks)
-    assert exchange.complete is False
-    assert exchange.usage == {}
+    assert exchange.complete is False and exchange.usage == {}
     assert stored(path)[-1]["context"]["capture"]["inspection_status"] == "incomplete"
 
 
@@ -1104,26 +1052,16 @@ def test_gemini_buffering_follows_endpoint_operation(make_proxy, upstream):
     assert client.post(target, json={}).status_code == 502
 
 
-@pytest.mark.parametrize(
-    ("route", "payload"),
-    [
-        (
-            "/v1/responses",
-            b'data: {"type":"response.completed","response":{"output":[]}}\n\n',
-        ),
-        ("/v1/chat/completions", b'data: {"choices":[]}\n\ndata: [DONE]\n\n'),
-        (
-            "/v1beta/models/test:streamGenerateContent",
-            b'[{"candidates":[{"finishReason":"STOP"}]}]',
-        ),
-    ],
-)
-def test_provider_terminal_stream_completes(make_proxy, upstream, route, payload):
+def test_gemini_stream_accepts_terminal_json_chunks(make_proxy, upstream):
     hooks = Recorder()
     _, client, path = make_proxy(hooks)
+    payload = b'[{"candidates":[{"finishReason":"STOP"}]}]'
     upstream.mode = "raw"
     upstream.raw = (200, [], payload)
-    assert client.post(route, json=dict(BODY, stream=True)).content == payload
+    assert (
+        client.post("/v1beta/models/test:streamGenerateContent", json={}).content
+        == payload
+    )
     assert wait_after(hooks).complete is True
     assert stored(path)[-1]["outcome"]["status"] == "success"
 

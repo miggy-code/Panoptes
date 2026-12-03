@@ -12,7 +12,7 @@ import pytest
 from panoptes import AuditDB
 from panoptes.db import NotAnAuditDatabaseError
 
-FIXTURES = Path(__file__).parent / "fixtures"
+FIXTURES = Path(__file__).parents[1] / "fixtures"
 
 
 def snapshot(path):

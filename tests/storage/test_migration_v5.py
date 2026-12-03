@@ -16,7 +16,7 @@ import pytest
 from panoptes import AuditDB
 from panoptes.schema import SCHEMA_VERSION
 
-FIXTURES = Path(__file__).parent / "fixtures"
+FIXTURES = Path(__file__).parents[1] / "fixtures"
 V4_FIXTURES = {
     "agentgate_v4.db": 91,
     "panoptes_v4.db": 9,

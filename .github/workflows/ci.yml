@@ -68,9 +68,10 @@ jobs:
           /tmp/panoptes-wheel/bin/python -c "from importlib.metadata import version; assert version('panoptes-observe')"
           /tmp/panoptes-wheel/bin/python -c "from importlib.resources import files; assert files('panoptes').joinpath('py.typed').is_file()"
           /tmp/panoptes-wheel/bin/pip install "$(echo "$GITHUB_WORKSPACE"/dist/*.whl)[proxy]" 'pytest>=8,<9'
-          cp "$GITHUB_WORKSPACE/tests/test_public_imports.py" /tmp/test_public_imports.py
-          cp "$GITHUB_WORKSPACE/tests/test_request_capture.py" /tmp/test_panoptes_request_capture.py
           wheel_tests=$(mktemp -d)
+          cp "$GITHUB_WORKSPACE/tests/distribution/test_public_imports.py" "$wheel_tests/"
+          cp "$GITHUB_WORKSPACE/tests/proxy/test_request_capture.py" "$wheel_tests/"
           cp "$GITHUB_WORKSPACE/tests/wheel/investigating_a_session.py" "$wheel_tests/"
           cp "$GITHUB_WORKSPACE/docs/investigating-a-session.md" "$wheel_tests/"
-          /tmp/panoptes-wheel/bin/python -m pytest -q /tmp/test_public_imports.py /tmp/test_panoptes_request_capture.py "$wheel_tests/investigating_a_session.py"
+          cd "$wheel_tests"
+          /tmp/panoptes-wheel/bin/python -m pytest -q test_public_imports.py test_request_capture.py investigating_a_session.py
