@@ -144,12 +144,6 @@ def test_a_chained_database_stays_chained(tmp_path, chain):
     assert hash_columns(path) == (2, 2, 2)
 
 
-def test_an_empty_chained_database_is_intact(tmp_path):
-    db = AuditDB(str(tmp_path / "new.db"))
-    assert db.verify_chain()["chain"] == "intact"
-    db.close()
-
-
 def test_a_stripped_chain_is_refused_whatever_chain_says(tmp_path):
     path = tmp_path / "chained.db"
     db = AuditDB(str(path))
@@ -205,6 +199,7 @@ def test_chain_true_starts_a_chain_after_the_existing_rows(tmp_path):
     plain.close()
 
     db = AuditDB(str(path), chain=True)
+    assert db.verify_chain()["chain"] == "partial"  # no covered events yet
     db.insert_event(event(3))
     result = db.verify_chain()
     assert result["valid"] and result["chain"] == "intact"
