@@ -561,16 +561,19 @@ def test_streaming_is_not_buffered_and_after_exchange_never_delays_the_client(
     _, client, _ = make_proxy(hooks)
     body = dict(BODY, stream=True)
 
-    chunks = []
-    with client.stream("POST", "/v1/messages", json=body) as response:
-        it = response.iter_bytes()
-        chunks.append(next(it))  # arrives while the upstream is held
-        assert upstream.head_sent.wait(5) and not hooks.done.is_set()
+    try:
+        with client.stream("POST", "/v1/messages", json=body, timeout=3) as response:
+            chunks = response.iter_bytes()
+            first = next(chunks)
+            assert first.startswith(b"event: message_start")
+            assert upstream.head_sent.wait(1) and not upstream.gate.is_set()
+            assert not hooks.done.is_set()
+            upstream.gate.set()
+            assert b"message_stop" in b"".join(chunks)
+        assert not hooks.done.is_set()
+    finally:
         upstream.gate.set()
-        chunks.extend(it)  # the stream ends for the client...
-    assert b"message_stop" in b"".join(chunks)
-    assert not hooks.done.is_set()  # ...while after_exchange still blocks
-    release.set()
+        release.set()
     ex = wait_after(hooks)
     assert (ex.outcome, ex.status, ex.complete, ex.produced_output) == (
         "forwarded",
@@ -860,24 +863,6 @@ def test_the_legacy_gating_options_no_longer_exist(option):
         ProxyServer(port=0, hooks=ProxyHooks(), **option)
 
 
-def test_a_hooked_stream_is_relayed_not_buffered(make_proxy, upstream):
-    """The first chunk reaches the client while the upstream is still held."""
-    upstream.mode = "gated"
-    hooks = Recorder()
-    _, client, _ = make_proxy(hooks)
-    started = time.monotonic()
-    with client.stream(
-        "POST", "/v1/messages", json=dict(BODY, stream=True)
-    ) as response:
-        chunks = response.iter_bytes()
-        first = next(chunks)
-        elapsed = time.monotonic() - started
-        assert first.startswith(b"event: message_start") and elapsed < 3
-        upstream.gate.set()
-        list(chunks)
-    wait_after(hooks)
-
-
 def test_a_stream_is_relayed_not_buffered_and_recorded_as_passthrough(
     make_proxy, upstream
 ):
@@ -885,7 +870,7 @@ def test_a_stream_is_relayed_not_buffered_and_recorded_as_passthrough(
     upstream.mode = "gated"
     _, client, db_path = make_proxy(None)
     with client.stream(
-        "POST", "/v1/messages", json=dict(BODY, stream=True)
+        "POST", "/v1/messages", json=dict(BODY, stream=True), timeout=3
     ) as response:
         chunks = response.iter_bytes()
         assert next(chunks).startswith(b"event: message_start")
@@ -897,6 +882,7 @@ def test_a_stream_is_relayed_not_buffered_and_recorded_as_passthrough(
         if any(e["event_type"] == "model_response" for e in events):
             break
         time.sleep(0.05)
+    assert [e["event_type"] for e in events] == ["model_request", "model_response"]
     assert {e["context"]["capture"]["stream_delivery"] for e in events} == {
         "passthrough_audit_only"
     }

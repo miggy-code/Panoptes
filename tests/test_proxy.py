@@ -877,11 +877,7 @@ def test_sse_parsing_anthropic_text():
         ]
     )
 
-    events = _parse_sse_events(sse)
-    # Should parse: message_start, content_block_start, 2x delta, content_block_stop, message_delta, message_stop
-    assert len(events) >= 5, f"Expected ≥5 parsed events, got {len(events)}"
-
-    result = _reassemble_anthropic_sse(events)
+    result = _parse_sse_response(sse, "anthropic")
     assert result["type"] == "message"
     assert result["role"] == "assistant"
     assert result["model"] == "claude-opus-4-5"
@@ -918,24 +914,6 @@ def test_sse_parsing_anthropic_tool_use():
     assert block["input"] == {"expr": "2+2"}, f"Got {block['input']}"
     assert result["usage"]["input_tokens"] == 100
     assert result["usage"]["output_tokens"] == 50
-
-
-def test_sse_parsing_anthropic_via_parse_sse_response():
-    """_parse_sse_response dispatches to Anthropic reassembly for 'anthropic' format."""
-    sse = b"\n".join(
-        [
-            b'data: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"model":"claude-3","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":5,"output_tokens":1}}}',
-            b'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
-            b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}',
-            b'data: {"type":"content_block_stop","index":0}',
-            b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}',
-            b'data: {"type":"message_stop"}',
-        ]
-    )
-    result = _parse_sse_response(sse, "anthropic")
-    assert result is not None
-    assert result["content"][0]["text"] == "Hi"
-    assert result["usage"]["output_tokens"] == 3
 
 
 @pytest.mark.parametrize(
@@ -1026,7 +1004,7 @@ def test_sse_parsing_openai_text():
         f"Expected 4 parsed chunks (ignoring [DONE]), got {len(events)}"
     )
 
-    result = OpenAIProvider().reassemble_sse(sse, path="/v1/chat/completions")
+    result = _parse_sse_response(sse, "openai")
     assert result["id"] == "chatcmpl-x"
     assert result["model"] == "gpt-4"
     assert len(result["choices"]) == 1
@@ -1058,20 +1036,6 @@ def test_sse_parsing_openai_tool_calls():
     assert tc["function"]["name"] == "calculator"
     parsed_args = json.loads(tc["function"]["arguments"])
     assert parsed_args == {"expr": "2+2"}, f"Got {parsed_args}"
-
-
-def test_sse_parsing_openai_via_parse_sse_response():
-    """_parse_sse_response dispatches to OpenAI reassembly for 'openai' format."""
-    sse = b"\n".join(
-        [
-            b'data: {"id":"cc-z","object":"chat.completion.chunk","created":3000,"model":"gpt-4","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}',
-            b'data: {"id":"cc-z","object":"chat.completion.chunk","created":3000,"model":"gpt-4","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1}}',
-            b"data: [DONE]",
-        ]
-    )
-    result = _parse_sse_response(sse, "openai")
-    assert result is not None
-    assert result["choices"][0]["message"]["content"] == "Hi"
 
 
 def _responses_sse(*events: dict) -> bytes:
