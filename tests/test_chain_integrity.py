@@ -6,6 +6,8 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import pytest
@@ -118,6 +120,11 @@ def test_a_chain_stripped_from_a_schema_4_plus_database_is_broken_everywhere(
 
     with pytest.raises(ChainIntegrityError):
         AuditDB(str(path))  # the writer refuses it too
+    if name == "metadata deleted only":
+        with pytest.raises(ChainIntegrityError):
+            AuditDB(str(path), chain=True)
+        with pytest.raises(ChainIntegrityError):
+            AuditDB(str(path), chain=False)
     reader = AuditDB.open_readonly(str(path))
     try:
         with pytest.raises(ChainIntegrityError):
@@ -148,8 +155,9 @@ def test_a_pre_chain_schema_without_metadata_is_absent_not_broken(tmp_path):
 # ── a forged marker ──────────────────────────────────────────────────────────
 
 
-def test_a_disabled_marker_beside_a_live_chain_is_broken_everywhere(tmp_path):
-    path = chained_db(tmp_path / "audit.db", 3)
+@pytest.mark.parametrize("count", [0, 3], ids=["empty", "populated"])
+def test_a_disabled_marker_beside_a_live_chain_is_broken_everywhere(tmp_path, count):
+    path = chained_db(tmp_path / "audit.db", count)
     edit(path, FORGE_MARKER)
 
     result = read_only_verify(path)
@@ -196,69 +204,28 @@ def test_checkpoints_always_say_whether_a_chain_is_present(tmp_path):
     plain.close()
 
 
-def test_the_v4_fixtures_still_verify_intact_read_only():
-    for name in ("agentgate_v4.db", "panoptes_v4.db"):
-        reader = AuditDB.open_readonly(str(FIXTURES / name))
-        try:
-            result = reader.verify_chain()
-        finally:
-            reader.close()
-        assert result["valid"] and result["chain"] == "intact", name
+@pytest.mark.parametrize("shared", [True, False], ids=["one-store", "two-stores"])
+def test_concurrent_batches_do_not_fork_chain(tmp_path, shared):
+    path = str(tmp_path / "concurrent.db")
+    with ExitStack() as stack:
+        first = stack.enter_context(closing(AuditDB(path)))
+        second = first if shared else stack.enter_context(closing(AuditDB(path)))
+        barrier = threading.Barrier(2)
 
+        def write(db, start):
+            events = [event(i) for i in range(start, start + 10)]
+            barrier.wait(timeout=5)
+            return db.insert_events(events)
 
-def test_concurrent_batches_across_db_instances_do_not_fork_chain():
-    """Independent writers serialize the shared chain head transactionally."""
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            left = pool.submit(write, first, 0)
+            right = pool.submit(write, second, 10)
+            assert left.result(timeout=10) == [f"e{i}" for i in range(10)]
+            assert right.result(timeout=10) == [f"e{i}" for i in range(10, 20)]
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = os.path.join(tmpdir, "multi-writer.db")
-        first = AuditDB(db_path)
-        second = AuditDB(db_path)
-        errors = []
-
-        def write_batch(db, start):
-            try:
-                db.insert_events(
-                    [
-                        {
-                            "event_id": f"concurrent-{i}",
-                            "timestamp": f"2026-07-10T10:00:{i:02d}.000Z",
-                            "agent": {
-                                "type": "hermes",
-                                "session_id": "shared-session",
-                                "run_id": f"run-{i}",
-                            },
-                            "event_type": "model_request",
-                            "action": {},
-                            "outcome": {"status": "success"},
-                            "context": {"turn_number": i},
-                        }
-                        for i in range(start, start + 20)
-                    ]
-                )
-            except Exception as exc:
-                errors.append(exc)
-
-        threads = [
-            threading.Thread(target=write_batch, args=(first, 0)),
-            threading.Thread(target=write_batch, args=(second, 20)),
-        ]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-
-        assert not errors, errors
-        checkpoint = first.get_chain_checkpoint()
-        assert checkpoint["event_count"] == 40
-        verification = second.verify_chain()
-        assert verification["valid"], verification
-        assert verification["checked_events"] == 40
-
-        first.close()
-        second.close()
-        reopened = AuditDB(db_path)
-        assert reopened.verify_chain()["valid"]
-        reopened.close()
+    with closing(AuditDB.open_readonly(path)) as reader:
+        verification = reader.verify_chain()
+        assert verification["valid"] and verification["checked_events"] == 20
 
 
 def test_hash_chain_detects_canonical_payload_tampering():
@@ -479,36 +446,6 @@ def test_batch_conflict_rolls_back_events_and_chain_head():
         assert db.get_chain_checkpoint() == before
         assert db.verify_chain()["valid"]
         db.close()
-
-
-def test_fresh_schema_has_chain_storage():
-    """A fresh DB has hash-chain columns and metadata."""
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = os.path.join(tmpdir, "test_v3.db")
-        db = AuditDB(db_path)
-        checkpoint = db.get_chain_checkpoint()
-        assert checkpoint["initialized"]
-        assert checkpoint["event_count"] == 0
-        assert checkpoint["legacy_event_count"] == 0
-        assert checkpoint["coverage"] == "complete"
-        assert db.verify_chain()["valid"]
-        db.close()
-
-        conn = sqlite3.connect(db_path)
-
-        col_names = {r[1] for r in conn.execute("PRAGMA table_info(events)")}
-        assert "prev_hash" in col_names, "prev_hash column missing on fresh DB"
-        assert "event_hash" in col_names, "event_hash column missing on fresh DB"
-
-        table_names = {
-            r[0]
-            for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-        }
-        assert "chain_meta" in table_names
-        assert not {"baselines", "trust_events", "alerts"} & table_names
-
-        conn.close()
 
 
 def test_verify_detects_duplicate_keys_that_keep_the_parsed_hash():

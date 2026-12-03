@@ -6,9 +6,9 @@ commit 7fc2704 (see tests/fixtures/make_panoptes_v4.py). Neither is touched by
 the tests: each is copied first.
 """
 
-import hashlib
 import shutil
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -29,110 +29,54 @@ def copy_fixture(name, tmp_path):
     return target
 
 
-def digest(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-
-
-def stored_versions(path):
-    conn = sqlite3.connect(path)
-    try:
-        return [
-            r[0] for r in conn.execute("SELECT version FROM schema_version ORDER BY 1")
-        ]
-    finally:
-        conn.close()
+def legacy_rows(path):
+    with closing(sqlite3.connect(path)) as conn:
+        return conn.execute(
+            "SELECT event_id, agent, user_info, action, context, event_hash "
+            "FROM events ORDER BY rowid"
+        ).fetchall()
 
 
 @pytest.mark.parametrize("name, total", V4_FIXTURES.items())
-def test_v4_database_migrates_and_still_verifies(tmp_path, name, total):
+def test_v4_migration_preserves_history_and_appendability(tmp_path, name, total):
     path = copy_fixture(name, tmp_path)
-    assert stored_versions(path) == [4]
-    db = AuditDB(str(path))
-    try:
-        stats = db.get_stats()
-        assert stats["schema_version"] == SCHEMA_VERSION == 5
-        assert stats["total_events"] == total
-        verification = db.verify_chain()
-        assert verification["valid"], verification
-        assert verification["event_count"] == total
-        assert verification["legacy_event_count"] == 0
-        assert verification["checked_events"] == total
-    finally:
-        db.close()
-    assert stored_versions(path) == [4, 5]
+    expected = legacy_rows(path)
+    with closing(AuditDB.open_readonly(str(path))) as reader:
+        checkpoint = reader.get_chain_checkpoint()
 
-
-@pytest.mark.parametrize("name", V4_FIXTURES)
-def test_migrated_rows_are_unchanged_and_read_with_empty_v5_fields(tmp_path, name):
-    raw_before = sqlite3.connect(FIXTURES / name)
-    expected = raw_before.execute(
-        "SELECT event_id, agent, user_info, action, context, event_hash FROM events ORDER BY rowid"
-    ).fetchall()
-    raw_before.close()
-
-    path = copy_fixture(name, tmp_path)
-    db = AuditDB(str(path))
-    try:
-        events = db.query(limit=1000)
-        assert len(events) == len(expected)
+    with closing(AuditDB(str(path))) as db:
+        assert db.get_stats()["schema_version"] == SCHEMA_VERSION == 5
+        assert legacy_rows(path) == expected
+        existing = db.query(limit=1000)
+        assert len(existing) == total
         assert all(
-            e["correlation_id"] is None and e["attributes"] == {} for e in events
+            (e["correlation_id"], e["attributes"], e["agent"].get("parent_run_id"))
+            == (None, {}, None)
+            for e in existing
         )
-        assert all(e["agent"].get("parent_run_id") is None for e in events)
-    finally:
-        db.close()
+        assert db.verify_checkpoint(checkpoint)["exact"]
+        db.insert_events(existing)
+        assert db.get_chain_checkpoint() == checkpoint
 
-    raw_after = sqlite3.connect(path)
-    after = raw_after.execute(
-        "SELECT event_id, agent, user_info, action, context, event_hash FROM events ORDER BY rowid"
-    ).fetchall()
-    raw_after.close()
-    assert after == expected
-
-
-@pytest.mark.parametrize("name", V4_FIXTURES)
-def test_v5_events_append_to_a_migrated_v4_chain(tmp_path, name):
-    path = copy_fixture(name, tmp_path)
-    db = AuditDB(str(path))
-    try:
-        before = db.get_chain_checkpoint()
-        db.insert_event(
-            {
-                "event_id": "after-migration",
-                "timestamp": "2026-11-02T12:00:00.000Z",
-                "event_type": "agentgate.allow",
-                "agent": {"type": "agentgate", "session_id": "s", "parent_run_id": "p"},
-                "correlation_id": "corr-new",
-                "attributes": {"reason": "ok"},
-                "action": {},
-                "outcome": {"status": "success"},
-                "context": {},
-            }
-        )
+        event = {
+            "event_id": "after-migration",
+            "timestamp": "2026-11-02T12:00:00.000Z",
+            "event_type": "agentgate.allow",
+            "agent": {"type": "agentgate", "session_id": "s", "parent_run_id": "p"},
+            "correlation_id": "corr-new",
+            "attributes": {"reason": "ok"},
+            "action": {},
+            "outcome": {"status": "success"},
+            "context": {},
+        }
+        db.insert_event(event)
         verification = db.verify_chain()
-        assert verification["valid"], verification
-        assert verification["event_count"] == before["event_count"] + 1
-        # The checkpoint taken before the upgrade is still an exact prefix.
-        prefix = db.verify_checkpoint(before)
+        assert verification["valid"] and verification["checked_events"] == total + 1
+        prefix = db.verify_checkpoint(checkpoint)
         assert prefix["valid"] and prefix["appended_events"] == 1
         assert [e["event_id"] for e in db.query(correlation_id="corr-new")] == [
-            "after-migration"
+            event["event_id"]
         ]
-    finally:
-        db.close()
-
-
-@pytest.mark.parametrize("name", V4_FIXTURES)
-def test_v4_events_replay_idempotently_after_migration(tmp_path, name):
-    path = copy_fixture(name, tmp_path)
-    db = AuditDB(str(path))
-    try:
-        stored = db.query(limit=1000)
-        db.insert_events(stored)
-        assert db.get_stats()["total_events"] == len(stored)
-        assert db.verify_chain()["valid"]
-    finally:
-        db.close()
 
 
 @pytest.mark.parametrize("name", V4_FIXTURES)

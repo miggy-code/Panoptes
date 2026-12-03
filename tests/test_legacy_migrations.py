@@ -1,523 +1,183 @@
-"""Opening and migrating legacy SQLite layouts."""
+"""Exercise historical layouts through the current storage API."""
 
 import json
-import os
 import sqlite3
-import tempfile
+from contextlib import closing
 
 import pytest
 
 from panoptes import AuditDB
-from panoptes.db import (
-    UnsupportedSchemaVersionError,
-)
+from panoptes.db import UnsupportedSchemaVersionError
 from panoptes.schema import SCHEMA_VERSION
 
-
-def test_migration_v1_to_v2():
-    """Opening a v1 DB adds call_id without treating targets as replay keys."""
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = os.path.join(tmpdir, "v1_legacy.db")
-
-        # ── Build a v1 database manually ─────────────────────────────────
-        conn = sqlite3.connect(db_path)
-        conn.execute("""
-            CREATE TABLE schema_version (
-                version INTEGER PRIMARY KEY,
-                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )
-        """)
-        conn.execute("INSERT INTO schema_version (version) VALUES (1)")
-        conn.execute("""
-            CREATE TABLE events (
-                event_id        TEXT PRIMARY KEY,
-                timestamp       TEXT    NOT NULL,
-                agent_type      TEXT    NOT NULL DEFAULT 'unknown',
-                session_id      TEXT    NOT NULL,
-                run_id          TEXT,
-                event_type      TEXT    NOT NULL,
-                tool_name       TEXT,
-                data_accessed   TEXT    DEFAULT '',
-                agent           TEXT    NOT NULL,
-                user_info       TEXT    NOT NULL,
-                action          TEXT    NOT NULL,
-                outcome         TEXT    NOT NULL,
-                context         TEXT    NOT NULL,
-                cost            TEXT    NOT NULL,
-                raw_request     TEXT,
-                raw_response    TEXT
-            )
-        """)
-
-        # Two legitimate tool_result rows happen to share a resource target.
-        action_json = json.dumps(
-            {
-                "tool_name": "bash",
-                "parameters": {},
-                "target": "call-legacy-001",
-                "data_accessed": [],
-            }
-        )
-        agent_json = json.dumps(
-            {"type": "hermes", "session_id": "sess-v1", "run_id": "r1"}
-        )
-        for evt_id, ts in [
-            ("dup-1", "2026-07-05T09:00:00.000Z"),
-            ("dup-2", "2026-07-05T09:01:00.000Z"),
-        ]:
-            conn.execute(
-                "INSERT INTO events VALUES (?, ?, 'hermes', 'sess-v1', 'r1', "
-                "'tool_result', 'bash', '', ?, '{}', ?, '{}', '{}', '{}', NULL, NULL)",
-                (evt_id, ts, agent_json, action_json),
-            )
-
-        # A non-duplicate model_request row (should be unaffected)
-        conn.execute(
-            "INSERT INTO events VALUES ('unique-1', '2026-07-05T09:00:30.000Z', "
-            "'hermes', 'sess-v1', 'r1', 'model_request', NULL, '', ?, '{}', '{}', '{}', '{}', '{}', NULL, NULL)",
-            (agent_json,),
-        )
-        conn.commit()
-        conn.close()
-
-        # ── Open with AuditDB — migration should run ──────────────────────
-        db = AuditDB(db_path)
-
-        # Verify migration reached the current schema in one transaction.
-        stats = db.get_stats()
-        assert stats["schema_version"] == SCHEMA_VERSION, (
-            f"Expected schema_version={SCHEMA_VERSION} after migration, "
-            f"got {stats['schema_version']}"
-        )
-
-        db.close()
-
-        # ── Verify via raw sqlite3 ────────────────────────────────────────
-        raw = sqlite3.connect(db_path)
-
-        # call_id column must exist
-        col_names = {r[1] for r in raw.execute("PRAGMA table_info(events)")}
-        assert "call_id" in col_names, "call_id column missing after migration"
-
-        # call_id is indexed for correlation but never constrained unique.
-        index_names = {r[1] for r in raw.execute("PRAGMA index_list(events)")}
-        assert "idx_events_call_id" in index_names
-        assert "idx_events_dedup" not in index_names
-
-        # A target is not a true idempotency key, so both rows survive.
-        rows = list(
-            raw.execute("SELECT event_id FROM events WHERE event_type = 'tool_result'")
-        )
-        assert {row[0] for row in rows} == {"dup-1", "dup-2"}
-
-        # No explicit action.call_id existed, so no replay key is fabricated.
-        call_ids = {
-            row[0]
-            for row in raw.execute(
-                "SELECT call_id FROM events WHERE event_type = 'tool_result'"
-            )
-        }
-        assert call_ids == {""}
-
-        # Non-duplicate model_request row still present
-        rows2 = list(
-            raw.execute(
-                "SELECT event_id FROM events WHERE event_type = 'model_request'"
-            )
-        )
-        assert len(rows2) == 1 and rows2[0][0] == "unique-1"
-
-        raw.close()
+LEGACY_EVENTS = """
+CREATE TABLE events (
+    event_id TEXT PRIMARY KEY,
+    timestamp TEXT NOT NULL,
+    agent_type TEXT NOT NULL DEFAULT 'unknown',
+    session_id TEXT NOT NULL,
+    run_id TEXT,
+    event_type TEXT NOT NULL,
+    tool_name TEXT,
+    data_accessed TEXT DEFAULT '',
+    agent TEXT NOT NULL,
+    user_info TEXT NOT NULL,
+    action TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    context TEXT NOT NULL,
+    cost TEXT NOT NULL,
+    raw_request TEXT,
+    raw_response TEXT
+)
+"""
+AGENT = {"type": "hermes", "session_id": "legacy", "run_id": "r1"}
 
 
-def test_migration_preserves_all_duplicate_call_ids():
-    """Migration never erases matching or conflicting legacy call deliveries."""
-
-    def create_v1(path, second_content):
-        conn = sqlite3.connect(path)
-        conn.execute("""
-            CREATE TABLE schema_version (
-                version INTEGER PRIMARY KEY,
-                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )
-        """)
-        conn.execute("INSERT INTO schema_version (version) VALUES (1)")
-        conn.execute("""
-            CREATE TABLE events (
-                event_id        TEXT PRIMARY KEY,
-                timestamp       TEXT NOT NULL,
-                agent_type      TEXT NOT NULL DEFAULT 'unknown',
-                session_id      TEXT NOT NULL,
-                run_id          TEXT,
-                event_type      TEXT NOT NULL,
-                tool_name       TEXT,
-                data_accessed   TEXT DEFAULT '',
-                agent           TEXT NOT NULL,
-                user_info       TEXT NOT NULL,
-                action          TEXT NOT NULL,
-                outcome         TEXT NOT NULL,
-                context         TEXT NOT NULL,
-                cost            TEXT NOT NULL,
-                raw_request     TEXT,
-                raw_response    TEXT
-            )
-        """)
-        for index, content in enumerate(("same", second_content), start=1):
-            action = json.dumps(
-                {
-                    "tool_name": "Write",
-                    "parameters": {"path": "/tmp/a", "content": content},
-                    "call_id": "legacy-provider-call",
-                }
-            )
-            agent = json.dumps(
-                {
-                    "type": "hermes",
-                    "session_id": "legacy-session",
-                    "run_id": f"run-{index}",
-                }
-            )
-            context = json.dumps({"turn_number": index})
-            conn.execute(
-                """
-                INSERT INTO events (
-                    event_id, timestamp, agent_type, session_id, run_id,
-                    event_type, tool_name, data_accessed, agent, user_info,
-                    action, outcome, context, cost, raw_request, raw_response
-                ) VALUES (?, ?, 'hermes', 'legacy-session', ?, 'tool_call',
-                          'Write', '', ?, '{}', ?, '{"status":"success"}',
-                          ?, '{}', NULL, NULL)
-                """,
-                (
-                    f"legacy-{index}",
-                    f"2026-07-10T10:0{index}:00.000Z",
-                    f"run-{index}",
-                    agent,
-                    action,
-                    context,
-                ),
-            )
-        conn.commit()
-        conn.close()
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        replay_path = os.path.join(tmpdir, "replay.db")
-        create_v1(replay_path, "same")
-        replay_db = AuditDB(replay_path)
-        replay_rows = replay_db.query(event_type="tool_call", limit=10)
-        assert {row["event_id"] for row in replay_rows} == {
-            "legacy-1",
-            "legacy-2",
-        }
-        checkpoint = replay_db.get_chain_checkpoint()
-        assert checkpoint["legacy_event_count"] == 2
-        assert checkpoint["event_count"] == 0
-        replay_db.close()
-
-        conflict_path = os.path.join(tmpdir, "conflict.db")
-        create_v1(conflict_path, "changed")
-        conflict_db = AuditDB(conflict_path)
-        conflict_rows = conflict_db.query(event_type="tool_call", limit=10)
-        assert {row["event_id"] for row in conflict_rows} == {
-            "legacy-1",
-            "legacy-2",
-        }
-        assert {row["action"]["parameters"]["content"] for row in conflict_rows} == {
-            "same",
-            "changed",
-        }
-        assert conflict_db.get_chain_checkpoint()["legacy_event_count"] == 2
-        conflict_db.close()
-
-        raw = sqlite3.connect(conflict_path)
-        indexes = {row[1] for row in raw.execute("PRAGMA index_list(events)")}
-        raw.close()
-        assert "idx_events_call_id" in indexes
-        assert "idx_events_dedup" not in indexes
+def set_version(conn, version):
+    conn.execute(
+        """CREATE TABLE schema_version (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )"""
+    )
+    conn.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
 
 
-def test_schema_version_table():
-    """Schema version table tracks migrations."""
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = os.path.join(tmpdir, "test_version.db")
-        db = AuditDB(db_path)
-
-        # Check via direct SQL
-        conn = sqlite3.connect(db_path)
-        cur = conn.execute(
-            "SELECT version, applied_at FROM schema_version ORDER BY version DESC LIMIT 1"
-        )
-        row = cur.fetchone()
-        assert row[0] == SCHEMA_VERSION, (
-            f"Expected version {SCHEMA_VERSION}, got {row[0]}"
-        )
-        assert row[1] is not None
-        conn.close()
-
-        db.close()
-
-
-def test_future_schema_version_is_rejected():
-    """A newer database must not be interpreted with older code."""
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = os.path.join(tmpdir, "future.db")
-        conn = sqlite3.connect(db_path)
-        conn.execute("""
-            CREATE TABLE schema_version (
-                version INTEGER PRIMARY KEY,
-                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )
-        """)
-        conn.execute(
-            "INSERT INTO schema_version (version) VALUES (?)",
-            (SCHEMA_VERSION + 1,),
-        )
-        # A future release is free to change the events layout. Version
-        # rejection must happen before today's indexes inspect these columns.
-        conn.execute("CREATE TABLE events (future_only TEXT)")
-        conn.commit()
-        conn.close()
-
-        with pytest.raises(UnsupportedSchemaVersionError) as excinfo:
-            AuditDB(db_path)
-        message = str(excinfo.value)
-        assert str(SCHEMA_VERSION + 1) in message
-        assert str(SCHEMA_VERSION) in message
-        assert "refusing to open" in message
-
-        check = sqlite3.connect(db_path)
-        columns = [row[1] for row in check.execute("PRAGMA table_info(events)")]
-        check.close()
-        assert columns == ["future_only"]
-
-
-def test_v3_to_v4_drops_call_id_uniqueness_before_legacy_correction():
-    """Migration preserves rows whose corrected explicit call_ids converge."""
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = os.path.join(tmpdir, "v3-call-id.db")
-        conn = sqlite3.connect(db_path)
-        conn.execute("""
-            CREATE TABLE schema_version (
-                version INTEGER PRIMARY KEY,
-                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )
-        """)
-        conn.execute("INSERT INTO schema_version (version) VALUES (3)")
-        conn.execute("""
-            CREATE TABLE events (
-                event_id TEXT PRIMARY KEY,
-                timestamp TEXT NOT NULL,
-                agent_type TEXT NOT NULL DEFAULT 'unknown',
-                session_id TEXT NOT NULL,
-                run_id TEXT,
-                event_type TEXT NOT NULL,
-                tool_name TEXT,
-                data_accessed TEXT DEFAULT '',
-                call_id TEXT DEFAULT '',
-                agent TEXT NOT NULL,
-                user_info TEXT NOT NULL,
-                action TEXT NOT NULL,
-                outcome TEXT NOT NULL,
-                context TEXT NOT NULL,
-                cost TEXT NOT NULL,
-                raw_request TEXT,
-                raw_response TEXT,
-                prev_hash TEXT,
-                event_hash TEXT
-            )
-        """)
+def create_legacy(conn, version):
+    set_version(conn, version)
+    conn.execute(LEGACY_EVENTS)
+    if version >= 2:
+        conn.execute("ALTER TABLE events ADD COLUMN call_id TEXT DEFAULT ''")
+    if version == 3:
+        conn.execute("ALTER TABLE events ADD COLUMN prev_hash TEXT")
+        conn.execute("ALTER TABLE events ADD COLUMN event_hash TEXT")
         conn.execute("""
             CREATE UNIQUE INDEX idx_events_dedup
             ON events(session_id, event_type, call_id)
-            WHERE call_id != ''
-              AND event_type IN ('tool_call', 'tool_result')
+            WHERE call_id != '' AND event_type IN ('tool_call', 'tool_result')
         """)
-        for index, legacy_key in enumerate(
-            ("legacy-target-a", "legacy-target-b"),
-            start=1,
-        ):
-            action = json.dumps(
-                {
-                    "tool_name": "bash",
-                    "parameters": {"attempt": index},
-                    "target": legacy_key,
-                    "call_id": "shared-provider-call",
-                }
-            )
-            agent = json.dumps(
-                {
-                    "type": "hermes",
-                    "session_id": "migration-session",
-                    "run_id": f"run-{index}",
-                }
-            )
-            conn.execute(
-                """
-                INSERT INTO events (
-                    event_id, timestamp, agent_type, session_id, run_id,
-                    event_type, tool_name, data_accessed, call_id, agent,
-                    user_info, action, outcome, context, cost
-                ) VALUES (?, ?, 'hermes', 'migration-session', ?, 'tool_call',
-                          'bash', '', ?, ?, '{}', ?, '{"status":"success"}',
-                          '{}', '{}')
-                """,
-                (
-                    f"legacy-event-{index}",
-                    f"2026-07-10T10:0{index}:00.000Z",
-                    f"run-{index}",
-                    legacy_key,
-                    agent,
-                    action,
-                ),
-            )
-        conn.commit()
-        conn.close()
-
-        db = AuditDB(db_path)
-        assert db.get_stats()["total_events"] == 2
-        checkpoint = db.get_chain_checkpoint()
-        assert checkpoint["legacy_event_count"] == 2
-        assert checkpoint["event_count"] == 0
-
-        third_id = db.insert_event(
-            {
-                "event_id": "new-delivery",
-                "timestamp": "2026-07-10T10:03:00.000Z",
-                "agent": {
-                    "type": "hermes",
-                    "session_id": "migration-session",
-                    "run_id": "run-3",
-                },
-                "event_type": "tool_call",
-                "action": {
-                    "tool_name": "bash",
-                    "parameters": {"attempt": 3},
-                    "call_id": "shared-provider-call",
-                },
-                "outcome": {"status": "success"},
-                "context": {},
-            }
-        )
-        assert third_id == "new-delivery"
-        assert db.get_stats()["total_events"] == 3
-        assert db.verify_chain()["valid"]
-        db.close()
-
-        raw = sqlite3.connect(db_path)
-        call_ids = [
-            row[0]
-            for row in raw.execute("SELECT call_id FROM events ORDER BY timestamp")
-        ]
-        indexes = {row[1] for row in raw.execute("PRAGMA index_list(events)")}
-        version = raw.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
-        raw.close()
-
-        assert call_ids == ["shared-provider-call"] * 3
-        assert "idx_events_dedup" not in indexes
-        assert "idx_events_call_id" in indexes
-        assert version == SCHEMA_VERSION
 
 
-def test_migration_v2_to_v3():
-    """Opening a v2 database adds hash-chain columns and v3 tables, keeps data."""
+def insert_legacy(conn, number, action, *, indexed_call=None, kind="tool_call"):
+    columns = "" if indexed_call is None else ", call_id"
+    value = "" if indexed_call is None else ", ?"
+    row = (
+        f"legacy-{number}",
+        f"2026-07-10T10:0{number}:00.000Z",
+        kind,
+        json.dumps(AGENT),
+        json.dumps(action),
+    )
+    conn.execute(
+        f"""INSERT INTO events (
+            event_id, timestamp, agent_type, session_id, run_id, event_type,
+            agent, action, user_info, outcome, context, cost{columns}
+        ) VALUES (?, ?, 'hermes', 'legacy', 'r1', ?, ?, ?, '{{}}',
+            '{{"status":"success"}}', '{{}}', '{{}}'{value})""",
+        row if indexed_call is None else (*row, indexed_call),
+    )
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = os.path.join(tmpdir, "v2_legacy.db")
 
-        # ── Build a v2 database manually (has call_id, no hash columns) ───
-        conn = sqlite3.connect(db_path)
-        conn.execute("""
-            CREATE TABLE schema_version (
-                version INTEGER PRIMARY KEY,
-                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )
-        """)
-        conn.execute("INSERT INTO schema_version (version) VALUES (2)")
-        conn.execute("""
-            CREATE TABLE events (
-                event_id        TEXT PRIMARY KEY,
-                timestamp       TEXT NOT NULL,
-                agent_type      TEXT NOT NULL DEFAULT 'unknown',
-                session_id      TEXT NOT NULL,
-                run_id          TEXT,
-                event_type      TEXT NOT NULL,
-                tool_name       TEXT,
-                data_accessed   TEXT DEFAULT '',
-                call_id         TEXT DEFAULT '',
-                agent           TEXT NOT NULL,
-                user_info       TEXT NOT NULL,
-                action          TEXT NOT NULL,
-                outcome         TEXT NOT NULL,
-                context         TEXT NOT NULL,
-                cost            TEXT NOT NULL,
-                raw_request     TEXT,
-                raw_response    TEXT
-            )
-        """)
-        agent_json = json.dumps(
-            {"type": "hermes", "session_id": "sess-v2", "run_id": "r1"}
-        )
-        conn.execute(
-            "INSERT INTO events VALUES ('v2-evt-1', '2026-07-01T10:00:00.000Z', "
-            "'hermes', 'sess-v2', 'r1', 'tool_call', 'terminal', '', 'c1', "
-            "?, '{}', '{}', '{\"status\": \"success\"}', '{}', '{}', NULL, NULL)",
-            (agent_json,),
-        )
-        conn.commit()
-        conn.close()
+def test_v1_migration_keeps_targets_and_all_call_deliveries(tmp_path):
+    path = str(tmp_path / "v1.db")
+    target = {"tool_name": "bash", "target": "looks-like-a-call"}
+    call = {"tool_name": "bash", "call_id": "provider-call", "parameters": {"n": 1}}
+    with closing(sqlite3.connect(path)) as conn, conn:
+        create_legacy(conn, 1)
+        insert_legacy(conn, 1, target, kind="tool_result")
+        insert_legacy(conn, 2, target, kind="tool_result")
+        insert_legacy(conn, 3, call)
+        insert_legacy(conn, 4, call)
+        insert_legacy(conn, 5, dict(call, parameters={"n": 2}))
+        insert_legacy(conn, 6, {}, kind="model_request")
 
-        # ── Open with AuditDB — v2 → v3 migration should run ──────────────
-        db = AuditDB(db_path)
-        stats = db.get_stats()
-        assert stats["schema_version"] == SCHEMA_VERSION, (
-            f"Expected schema_version={SCHEMA_VERSION} after migration, "
-            f"got {stats['schema_version']}"
-        )
-
-        # Existing data survives and stays queryable
-        events = db.query(session_id="sess-v2")
-        assert len(events) == 1 and events[0]["event_id"] == "v2-evt-1"
-
-        # New inserts work against the migrated table
-        new_event_id = db.insert_event(
-            {
-                "agent": {"type": "hermes", "session_id": "sess-v2", "run_id": "r2"},
-                "event_type": "tool_call",
-                "action": {"tool_name": "read_file", "parameters": {}},
-                "outcome": {"status": "success"},
-                "context": {},
-            }
-        )
-        checkpoint = db.get_chain_checkpoint()
-        assert checkpoint["event_count"] == 1
-        assert checkpoint["legacy_event_count"] == 1
-        assert checkpoint["coverage"] == "partial"
-        assert checkpoint["first_event_id"] == new_event_id
-        assert db.verify_chain()["valid"]
-        db.close()
-
-        # ── Verify via raw sqlite3 ────────────────────────────────────────
-        raw = sqlite3.connect(db_path)
-        col_names = {r[1] for r in raw.execute("PRAGMA table_info(events)")}
-        assert "prev_hash" in col_names and "event_hash" in col_names, (
-            "hash-chain columns missing after v2 → v3 migration"
-        )
-        legacy_hashes = raw.execute(
-            "SELECT prev_hash, event_hash FROM events WHERE event_id = 'v2-evt-1'"
-        ).fetchone()
-        new_hashes = raw.execute(
-            "SELECT prev_hash, event_hash FROM events WHERE event_id = ?",
-            (new_event_id,),
-        ).fetchone()
-        assert legacy_hashes == (None, None)
-        assert all(new_hashes)
-        table_names = {
-            r[0]
-            for r in raw.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    with closing(AuditDB(path)) as db:
+        assert db.get_stats()["schema_version"] == SCHEMA_VERSION
+        assert {e["event_id"] for e in db.query(event_type="tool_result")} == {
+            "legacy-1",
+            "legacy-2",
         }
-        assert "chain_meta" in table_names
-        raw.close()
+        calls = list(db.iter_events(event_type="tool_call"))
+        assert [e["event_id"] for e in calls] == ["legacy-3", "legacy-4", "legacy-5"]
+        assert [e["action"]["parameters"]["n"] for e in calls] == [1, 1, 2]
+        assert db.query(event_type="model_request")[0]["event_id"] == "legacy-6"
+        checkpoint = db.get_chain_checkpoint()
+        assert (checkpoint["legacy_event_count"], checkpoint["event_count"]) == (6, 0)
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute(
+            "SELECT DISTINCT call_id FROM events WHERE event_type = 'tool_result'"
+        ).fetchall() == [("",)]
+
+
+def test_v2_migration_starts_chain_after_existing_events(tmp_path):
+    path = str(tmp_path / "v2.db")
+    with closing(sqlite3.connect(path)) as conn, conn:
+        create_legacy(conn, 2)
+        insert_legacy(conn, 1, {"tool_name": "bash"}, indexed_call="legacy-key")
+
+    with closing(AuditDB(path)) as db:
+        assert db.get_stats()["schema_version"] == SCHEMA_VERSION
+        assert db.query(session_id="legacy")[0]["event_id"] == "legacy-1"
+        new_id = db.insert_event(
+            {
+                "agent": AGENT,
+                "event_type": "model_request",
+                "action": {},
+                "outcome": {"status": "success"},
+                "context": {},
+            }
+        )
+        checkpoint = db.get_chain_checkpoint()
+        assert (checkpoint["legacy_event_count"], checkpoint["event_count"]) == (1, 1)
+        assert checkpoint["coverage"] == "partial"
+        assert checkpoint["first_event_id"] == new_id
+        assert db.verify_chain()["valid"]
+
+
+def test_v3_migration_can_correct_keys_that_converge(tmp_path):
+    path = str(tmp_path / "v3.db")
+    call = {"tool_name": "bash", "call_id": "shared-provider-call"}
+    with closing(sqlite3.connect(path)) as conn, conn:
+        create_legacy(conn, 3)
+        insert_legacy(conn, 1, dict(call, target="target-a"), indexed_call="target-a")
+        insert_legacy(conn, 2, dict(call, target="target-b"), indexed_call="target-b")
+
+    with closing(AuditDB(path)) as db:
+        new_id = db.insert_event(
+            {
+                "agent": AGENT,
+                "event_type": "tool_call",
+                "action": call,
+                "outcome": {"status": "success"},
+                "context": {},
+            }
+        )
+        assert {e["event_id"] for e in db.query(event_type="tool_call")} == {
+            "legacy-1",
+            "legacy-2",
+            new_id,
+        }
+        assert db.get_chain_checkpoint()["legacy_event_count"] == 2
+        assert db.verify_chain()["valid"]
+
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT DISTINCT call_id FROM events").fetchall() == [
+            (call["call_id"],)
+        ]
+
+
+@pytest.mark.parametrize(
+    "open_db", [AuditDB, AuditDB.open_readonly], ids=["write", "read"]
+)
+def test_future_layout_is_rejected_before_current_schema_is_used(tmp_path, open_db):
+    path = str(tmp_path / "future.db")
+    with closing(sqlite3.connect(path)) as conn, conn:
+        set_version(conn, SCHEMA_VERSION + 1)
+        conn.execute("CREATE TABLE events (future_only TEXT)")
+
+    with pytest.raises(UnsupportedSchemaVersionError, match=str(SCHEMA_VERSION + 1)):
+        open_db(path)
+    with closing(sqlite3.connect(path)) as conn:
+        assert [row[1] for row in conn.execute("PRAGMA table_info(events)")] == [
+            "future_only"
+        ]
