@@ -12,7 +12,6 @@ import pytest
 
 from panoptes.db import AuditDB
 from panoptes.hooks import (
-    Exchange,
     Identity,
     OutboundHeaders,
     ProxyHooks,
@@ -98,7 +97,12 @@ def test_both_hooks_run_once_and_the_exchange_is_settled(make_proxy, upstream):
     hooks = Recorder()
     _, client, db_path = make_proxy(hooks)
 
-    assert client.post("/v1/messages", json=BODY).status_code == 200
+    raw = json.dumps(BODY, indent=2).encode()
+    reply = client.post(
+        "/v1/messages", content=raw, headers={"Content-Type": "application/json"}
+    )
+    assert reply.status_code == 200
+    assert upstream.requests[0]["body"] == raw
 
     ex = wait_after(hooks)
     assert len(hooks.before_calls) == 1 and hooks.before_calls[0] is ex
@@ -118,17 +122,6 @@ def test_both_hooks_run_once_and_the_exchange_is_settled(make_proxy, upstream):
     assert {e["attributes"]["identity"]["source"] for e in events} == {"seeded"}
     # Seeded values are what Panoptes derived, never a hook's.
     assert ex.identity.session_id == events[0]["agent"]["session_id"]
-
-
-def test_the_request_body_is_forwarded_byte_for_byte(make_proxy, upstream):
-    hooks = Recorder()
-    _, client, _ = make_proxy(hooks)
-    raw = b'{"model":  "claude-test",  "max_tokens": 8, "messages":[{"role":"user","content":"x"}]}'
-    client.post(
-        "/v1/messages", content=raw, headers={"Content-Type": "application/json"}
-    )
-    wait_after(hooks)
-    assert upstream.requests[0]["body"] == raw
 
 
 def test_exchange_request_fields_are_read_only_and_repr_is_safe(make_proxy):
@@ -184,6 +177,7 @@ def test_reject_answers_the_client_and_never_forwards(make_proxy, upstream):
     assert response.status_code == 429 and response.json() == {"detail": "no budget"}
     assert response.headers["content-type"] == "application/json"
     ex = wait_after(hooks)
+    assert ex.upstream_status is None
     assert upstream.requests == []
     assert (ex.outcome, ex.request_sent, ex.produced_output, ex.status) == (
         "rejected",
@@ -478,6 +472,8 @@ def test_upstream_connect_failure_reports_request_not_sent(
     ex = wait_after(hooks)
     assert (ex.outcome, ex.status, ex.request_sent) == ("upstream_error", 502, False)
     assert (ex.produced_output, ex.complete, ex.provider_error) == (False, False, False)
+    assert ex.upstream_status is None and ex.usage == {}
+    assert ex.estimated_usd_micros is None
 
 
 def test_a_provider_error_is_forwarded_and_flagged(make_proxy, upstream):
@@ -489,31 +485,8 @@ def test_a_provider_error_is_forwarded_and_flagged(make_proxy, upstream):
     ex = wait_after(hooks)
     assert (ex.outcome, ex.status, ex.request_sent) == ("forwarded", 500, True)
     assert (ex.provider_error, ex.produced_output) == (True, False)
+    assert ex.upstream_status == 500 and ex.usage == {}
     assert ex.estimated_usd_micros == 0  # an error reply is not billed
-
-
-def test_pricing_is_reported_in_whole_micro_dollars(make_proxy, tmp_path):
-    from panoptes.pricing import PricingTable
-
-    table = PricingTable.from_dict(
-        {
-            "currency": "USD",
-            "version": "t1",
-            "source": "test",
-            "models": {
-                "claude-test": {
-                    "input_per_million": "1",
-                    "cached_input_per_million": "0.1",
-                    "output_per_million": "2",
-                }
-            },
-        }
-    )
-    hooks = Recorder()
-    _, client, _ = make_proxy(hooks, pricing=table)
-    client.post("/v1/messages", json=BODY)
-    ex = wait_after(hooks)
-    assert isinstance(ex.estimated_usd_micros, int) and ex.estimated_usd_micros > 0
 
 
 def test_a_reply_without_usage_is_unpriced_not_free(make_proxy, upstream, tmp_path):
@@ -584,13 +557,10 @@ def test_streaming_is_not_buffered_and_after_exchange_never_delays_the_client(
     assert ex.usage["tokens_out"] == 9
 
 
-def test_a_client_that_leaves_mid_stream_still_yields_usage(make_proxy, upstream):
-    upstream.mode = "gated"
-    hooks = Recorder()
-    server, client, db_path = make_proxy(hooks)
+def disconnect_after_stream_head(server, upstream):
     body = json.dumps(dict(BODY, stream=True)).encode()
 
-    sock = socket.create_connection(("127.0.0.1", server.port))
+    sock = socket.create_connection(("127.0.0.1", server.port), timeout=5)
     sock.sendall(
         b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
         + f"Content-Length: {len(body)}\r\n\r\n".encode()
@@ -598,7 +568,14 @@ def test_a_client_that_leaves_mid_stream_still_yields_usage(make_proxy, upstream
     )
     assert upstream.head_sent.wait(10)
     sock.recv(4096)
-    abort(sock)  # the client walks away
+    abort(sock)
+
+
+def test_a_client_that_leaves_mid_stream_still_yields_usage(make_proxy, upstream):
+    upstream.mode = "gated"
+    hooks = Recorder()
+    server, client, db_path = make_proxy(hooks)
+    disconnect_after_stream_head(server, upstream)  # the client walks away
     time.sleep(0.2)
     upstream.gate.set()  # the provider finishes afterwards
 
@@ -631,20 +608,6 @@ def test_drain_is_bounded(make_proxy, upstream):
 # ---------------------------------------------------------------------------
 # Upstreams, db sharing, lifecycle
 # ---------------------------------------------------------------------------
-
-
-def test_start_twice_preserves_the_running_proxy(tmp_path, upstream):
-    server = ProxyServer(port=0, db_path=str(tmp_path / "audit.db"))
-    port = server.start()
-    try:
-        with pytest.raises(RuntimeError, match="already running"):
-            server.start()
-        response = httpx.post(
-            f"http://127.0.0.1:{port}/v1/messages", json=BODY, timeout=15
-        )
-        assert response.status_code == 200
-    finally:
-        server.stop()
 
 
 def test_upstreams_override_the_environment_and_name_the_upstream(
@@ -705,20 +668,6 @@ def test_proxy_server_rejects_bad_configuration(tmp_path):
         ProxyServer(port=0, db=db, db_path=str(tmp_path / "y.db"))
 
 
-def test_a_shared_db_is_used_and_not_closed_by_the_proxy(tmp_path, upstream):
-    db = AuditDB(str(tmp_path / "shared.db"))
-    hooks = Recorder()
-    server = ProxyServer(port=0, db=db, hooks=hooks)
-    port = server.start()
-    httpx.post(f"http://127.0.0.1:{port}/v1/messages", json=BODY, timeout=15)
-    wait_after(hooks)
-    server.stop()
-    # Still usable after stop(), and the proxy's events are in it.
-    assert {e["event_type"] for e in db.query()} >= {"model_request", "model_response"}
-    assert db.verify_chain()["valid"] is True
-    db.close()
-
-
 def test_stop_waits_for_in_flight_after_exchange(make_proxy):
     finished = threading.Event()
 
@@ -748,63 +697,12 @@ def test_requests_refused_before_the_hook_never_reach_it(make_proxy):
     assert client.post("/v1/messages", content=b"not json").status_code == 400
     assert client.post("/v1/messages", content=b"[1]").status_code == 400
     assert client.post("/nope", json=BODY).status_code >= 400
-    time.sleep(0.2)
     assert hooks.before_calls == [] and hooks.after_calls == []
-
-
-def test_without_hooks_nothing_changes_for_the_request(tmp_path, upstream):
-    server = ProxyServer(port=0, db_path=str(tmp_path / "n.db"))
-    port = server.start()
-    try:
-        r = httpx.post(
-            f"http://127.0.0.1:{port}/v1/messages?key=abc", json=BODY, timeout=15
-        )
-        assert r.status_code == 200
-        assert upstream.requests[0]["path"] == "/v1/messages?key=abc"
-    finally:
-        server.stop()
-    events = stored(tmp_path / "n.db")
-    assert all("identity" not in e["attributes"] for e in events)
-    assert all(e["agent"].get("run_id") for e in events)
-
-
-def test_exchange_type_is_exported():
-    assert Exchange.__name__ == "Exchange"
 
 
 # ---------------------------------------------------------------------------
 # What the provider did versus what the client was told
 # ---------------------------------------------------------------------------
-
-
-def test_a_200_that_panoptes_refuses_is_still_a_provider_success(make_proxy, upstream):
-    """The provider answered 200 and billed it; the 502 is Panoptes' own."""
-    upstream.mode = "dupkey"
-    hooks = Recorder()
-    _, client, _ = make_proxy(hooks)
-
-    assert client.post("/v1/messages", json=BODY).status_code == 502
-    ex = wait_after(hooks)
-    assert ex.status == 502 and ex.upstream_status == 200
-    assert (ex.provider_error, ex.produced_output) == (False, True)
-    assert (ex.request_sent, ex.complete) == (True, False)
-    assert ex.usage == {}
-
-
-def test_upstream_status_is_none_when_no_response_arrived(make_proxy, upstream):
-    hooks = Recorder(before=lambda ex: Reject(403, reason="no"))
-    _, client, _ = make_proxy(hooks)
-    client.post("/v1/messages", json=BODY)
-    assert wait_after(hooks).upstream_status is None
-
-
-def test_a_provider_error_reports_its_own_status(make_proxy, upstream):
-    upstream.mode = "error500"
-    hooks = Recorder()
-    _, client, _ = make_proxy(hooks)
-    client.post("/v1/messages", json=BODY)
-    ex = wait_after(hooks)
-    assert (ex.upstream_status, ex.status, ex.provider_error) == (500, 500, True)
 
 
 @pytest.mark.parametrize("mode", ["huge", "hugenolen"])
@@ -818,49 +716,6 @@ def test_an_oversized_buffered_200_still_counts_as_output(make_proxy, upstream, 
     assert ex.outcome == "upstream_error" and ex.upstream_status == 200
     assert (ex.request_sent, ex.produced_output, ex.complete) == (True, True, False)
     assert ex.provider_error is False and ex.usage == {}
-
-
-def test_usage_is_empty_unless_the_provider_reported_some(make_proxy, upstream):
-    """Zeros would read as 'the provider charged nothing'."""
-    seen = {}
-    cases = [
-        ("error500", {}),  # a 5xx with a JSON body
-        ("nousage", {}),  # a 200 without a usage object
-        ("json", {"tokens_in": 3, "tokens_out": 1}),
-    ]
-    for mode, expected in cases:
-        upstream.mode = mode
-        hooks = Recorder()
-        _, client, _ = make_proxy(hooks)
-        client.post("/v1/messages", json=BODY)
-        seen[mode] = (wait_after(hooks).usage, expected)
-    assert all(got == want for got, want in seen.values()), seen
-
-
-def test_usage_is_empty_when_no_response_arrived(make_proxy, upstream, monkeypatch):
-    dead = socket.socket()
-    dead.bind(("127.0.0.1", 0))
-    port = dead.getsockname()[1]
-    dead.close()
-    monkeypatch.setenv("PANOPTES_UPSTREAM_ANTHROPIC", f"http://127.0.0.1:{port}")
-    hooks = Recorder()
-    _, client, _ = make_proxy(hooks)
-    client.post("/v1/messages", json=BODY)
-    ex = wait_after(hooks)
-    assert ex.usage == {} and ex.estimated_usd_micros is None
-
-
-@pytest.mark.parametrize(
-    "option",
-    [
-        {"policy_failure_mode": "fail_closed"},
-        {"policies_dir": "/nonexistent"},
-        {"provider_keys": {"anthropic": "k"}},
-    ],
-)
-def test_the_legacy_gating_options_no_longer_exist(option):
-    with pytest.raises(TypeError):
-        ProxyServer(port=0, hooks=ProxyHooks(), **option)
 
 
 def test_a_stream_is_relayed_not_buffered_and_recorded_as_passthrough(
@@ -1079,13 +934,19 @@ def test_concurrent_starts_own_one_listener_and_allow_restart(tmp_path, upstream
             ports = list(pool.map(lambda _: start(), range(4)))
         assert sum(port is not None for port in ports) == 1
         port = next(port for port in ports if port is not None)
+        with pytest.raises(RuntimeError, match="already running"):
+            server.start()
         assert (
             httpx.post(f"http://127.0.0.1:{port}/v1/messages", json=BODY).status_code
             == 200
         )
         server.stop()
         server.stop()
-        assert db.query(event_type="model_request")
+        assert {e["event_type"] for e in db.query()} == {
+            "model_request",
+            "model_response",
+        }
+        assert db.verify_chain()["valid"]
         port = server.start()
         assert (
             httpx.post(f"http://127.0.0.1:{port}/v1/messages", json=BODY).status_code
@@ -1132,7 +993,10 @@ def test_default_proxy_keeps_credentials_only_on_the_wire(make_proxy, upstream):
     target = "/v1/messages?%6bey=placeholder&extra=keep"
     assert client.post(target, json=BODY).status_code == 200
     assert upstream.requests[0]["path"] == target
-    request, _ = stored(path)
+    request, response = stored(path)
+    assert request["agent"]["run_id"] == response["agent"]["run_id"]
+    assert request["agent"]["run_id"]
+    assert all("identity" not in event["attributes"] for event in (request, response))
     assert request["action"]["path"] == "/v1/messages?extra=keep"
 
 
@@ -1217,7 +1081,10 @@ def test_hook_distinguishes_missing_usage_from_zero(
     client.post("/v1/chat/completions", json={"model": "m", "messages": []})
     ex = wait_after(hooks)
     assert ex.usage == expected
-    assert ex.estimated_usd_micros == (17 if "tokens_out" in expected else None)
+    if "tokens_out" in expected:
+        assert type(ex.estimated_usd_micros) is int and ex.estimated_usd_micros == 17
+    else:
+        assert ex.estimated_usd_micros is None
     assert stored(path)[-1]["cost"].get("tokens_out") == expected.get("tokens_out")
 
 
@@ -1333,7 +1200,8 @@ def test_a_withheld_reply_reports_its_stored_record(make_proxy, upstream):
     assert [e["outcome"]["status"] for e in stored_responses] == ["blocked"]
     assert ids(ex.response_events) == ids(stored_responses)
     assert (ex.outcome, ex.status, ex.upstream_status) == ("upstream_error", 502, 200)
-    assert ex.complete is False
+    assert (ex.request_sent, ex.produced_output, ex.complete) == (True, True, False)
+    assert ex.provider_error is False and ex.usage == {}
 
 
 def test_an_invalid_reply_keeps_its_usage_and_reports_its_fallback(

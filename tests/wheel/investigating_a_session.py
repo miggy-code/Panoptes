@@ -129,6 +129,10 @@ def test_investigate_a_session_from_the_installed_cli(tmp_path):
     assert [e["attributes"]["exchange_id"] for e in events] == [first_id] * 3 + [
         second_id
     ] * 4
+    first_run = events[0]["agent"]["run_id"]
+    second_run = events[3]["agent"]["run_id"]
+    assert first_run and second_run and first_run != second_run
+    assert [e["agent"]["run_id"] for e in events] == [first_run] * 3 + [second_run] * 4
     proposal, result, repeated = events[2], events[4], events[6]
     assert proposal["event_id"] != repeated["event_id"]
     assert (

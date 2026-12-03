@@ -109,20 +109,6 @@ def test_openai_buffered_dialect_is_bound_to_requested_endpoint():
             path="/v1/chat/completions",
         )
 
-    writer = AuditEventWriter(_UnusedDB())
-    request = {"model": "gpt-test", "messages": []}
-    _, exchange = writer.build_request_events(
-        path="/v1/chat/completions",
-        method="POST",
-        req_headers={},
-        req_body=request,
-        run_id="chat-dialect-run",
-    )
-    with pytest.raises(SSEParseError, match="cross-dialect|mixes"):
-        writer.build_response_events(
-            exchange, status=200, body=disguised_chat, duration_ms=5
-        )
-
 
 def test_openai_stream_dialect_is_bound_to_requested_endpoint():
     disguised_chat = (

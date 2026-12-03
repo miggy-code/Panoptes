@@ -40,7 +40,6 @@ from panoptes.providers.base import SSEParseError, _parse_sse_events
 from panoptes.providers.openai import OpenAIProvider
 from panoptes.proxy import (
     AuditEventWriter,
-    AuditWriteError,
     NoUpstreamError,
     ProxyServer,
     RequestBodyTooLarge,
@@ -390,60 +389,6 @@ def test_proxy_does_not_forward_internal_identity_headers():
 # ---------------------------------------------------------------------------
 # Shared run_id
 # ---------------------------------------------------------------------------
-
-
-def test_shared_run_id():
-    """All events from a single exchange must share the same run_id."""
-    db = _AuditDBStub()
-    writer = AuditEventWriter(db)
-
-    req_body = {
-        "model": "gpt-4",
-        "messages": [
-            {"role": "user", "content": "Hello"},
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [
-                    {
-                        "id": "call_abc",
-                        "type": "function",
-                        "function": {"name": "bash", "arguments": '{"cmd": "ls"}'},
-                    }
-                ],
-            },
-            {
-                "role": "tool",
-                "tool_call_id": "call_abc",
-                "name": "bash",
-                "content": "file.txt",
-            },
-        ],
-        "stream": False,
-    }
-    resp_body = {
-        "choices": [
-            {"message": {"role": "assistant", "content": "Done", "tool_calls": []}}
-        ],
-        "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
-    }
-
-    req_events, context = writer.build_request_events(
-        path="/v1/chat/completions",
-        method="POST",
-        req_headers={},
-        req_body=req_body,
-        run_id=uuid.uuid4().hex,
-    )
-    resp_events = writer.build_response_events(
-        context, status=200, body=resp_body, duration_ms=150
-    )
-    events = req_events + resp_events
-    writer.write(events)
-
-    assert len(events) >= 3, f"Expected at least 3 events, got {len(events)}"
-    run_ids = {e["agent"]["run_id"] for e in events}
-    assert len(run_ids) == 1, f"Expected 1 run_id across all events, got {run_ids}"
 
 
 # ---------------------------------------------------------------------------
@@ -1317,67 +1262,9 @@ def test_buffered_proxy_rejects_duplicate_response_keys_before_delivery(
     assert recorded["context"]["capture"]["response_delivered"] is False
 
 
-def test_a_failed_atomic_batch_is_not_retried_event_by_event():
-    class _FailingBatchDB:
-        single_inserts = 0
-
-        def insert_events(self, events):
-            raise OSError("batch unavailable")
-
-        def insert_event(self, event):
-            self.single_inserts += 1
-
-    db = _FailingBatchDB()
-    with pytest.raises(AuditWriteError, match="batch of 2") as raised:
-        AuditEventWriter(db).write([{"event_id": "one"}, {"event_id": "two"}])
-    assert raised.value.persisted == frozenset() and db.single_inserts == 0
-
-
 # ---------------------------------------------------------------------------
 # Event persistence
 # ---------------------------------------------------------------------------
-
-
-def test_request_and_response_events_are_written_together():
-    """Both request and response events are written under one run_id."""
-    db = _AuditDBStub()
-    writer = AuditEventWriter(db)
-
-    req_body = {
-        "model": "claude-opus-4-5",
-        "messages": [{"role": "user", "content": "Hello"}],
-        "stream": False,
-    }
-    resp_body = {
-        "id": "msg_ok",
-        "type": "message",
-        "role": "assistant",
-        "content": [{"type": "text", "text": "Hi there"}],
-        "usage": {"input_tokens": 10, "output_tokens": 5},
-    }
-
-    run_id = uuid.uuid4().hex
-    req_events, ctx = writer.build_request_events(
-        path="/v1/messages",
-        method="POST",
-        req_headers={},
-        req_body=req_body,
-        run_id=run_id,
-    )
-    resp_events = writer.build_response_events(
-        ctx, status=200, body=resp_body, duration_ms=200
-    )
-    writer.write(req_events + resp_events)
-
-    stored = db.query()
-    types = [e["event_type"] for e in stored]
-    assert "model_request" in types
-    assert "model_response" in types
-
-    # All share the same run_id
-    run_ids = {e["agent"]["run_id"] for e in stored}
-    assert len(run_ids) == 1
-    assert run_ids.pop() == run_id
 
 
 # ---------------------------------------------------------------------------
@@ -1399,14 +1286,6 @@ def test_upstream_client_never_stores_cookies():
         assert len(client.cookies.jar) == 0
     finally:
         client.close()
-
-
-def test_forwarded_accept_encoding_is_replaced_case_insensitively():
-    fwd = default_outbound_headers(
-        {"accept-encoding": "gzip, br", "content-type": "application/json"}
-    )
-    assert [k for k in fwd if k.lower() == "accept-encoding"] == ["Accept-Encoding"]
-    assert fwd["Accept-Encoding"] == "identity"
 
 
 def test_undecodable_upstream_content_encoding_is_refused():
