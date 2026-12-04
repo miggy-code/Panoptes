@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from typing import Any
 
 from .base import SSEParseError, _decode_function_arguments, _strict_json_loads
@@ -463,14 +465,97 @@ def _matching_final_action(
     return None
 
 
+@dataclass
+class _StreamedItem:
+    item: dict
+    done: bool = False
+    completed_fields: set[str] = dataclass_field(default_factory=set)
+
+    def extend_text(
+        self, event: dict, *, index: int, kind: str, key: str, label: str, target: str
+    ) -> None:
+        if self.done or key in self.completed_fields:
+            raise SSEParseError(f"{label} continued after completion at index {index}")
+        delta = event.get("delta")
+        if not isinstance(delta, str):
+            description = "function-call argument" if key == "arguments" else label
+            raise SSEParseError(f"{description} delta must be a string")
+        if self.item.get("type") != kind:
+            raise SSEParseError(f"{label} targeted {target} output index {index}")
+        existing = self.item.get(key, "")
+        if not isinstance(existing, str):
+            raise SSEParseError(f"{label} changed representation")
+        self.item[key] = existing + delta
+
+    def finish_text(
+        self, event: dict, *, index: int, kind: str, key: str, label: str
+    ) -> None:
+        if key in self.completed_fields:
+            raise SSEParseError(f"duplicate {label} completion at index {index}")
+        value = event.get(key)
+        source = event["type"]
+        if not isinstance(value, str):
+            raise SSEParseError(f"{source} is missing {key}")
+        merge = _merge_function_call if key == "arguments" else _merge_action_item
+        self.item = merge(self.item, {"type": kind, key: value}, source=source)
+        self.completed_fields.add(key)
+
+
+def _record_output_item(items: dict[int, _StreamedItem], event: dict) -> None:
+    source = event["type"]
+    index = _output_index(event, len(items))
+    item = event.get("item")
+    if not isinstance(item, dict):
+        raise SSEParseError(f"{source} is missing an item")
+    existing = items.get(index)
+    if source == "response.output_item.added":
+        if existing is not None:
+            raise SSEParseError(f"duplicate {source} for output index {index}")
+        items[index] = _StreamedItem(dict(item))
+        return
+
+    if existing is None:
+        items[index] = _StreamedItem(dict(item), done=True)
+        return
+    if existing.done:
+        raise SSEParseError(f"duplicate {source} for output index {index}")
+    earlier_type = existing.item.get("type")
+    item_type = item.get("type")
+    if earlier_type in _ACTION_OUTPUT_TYPES or item_type in _ACTION_OUTPUT_TYPES:
+        if earlier_type not in _ACTION_OUTPUT_TYPES:
+            raise SSEParseError(f"{source} changed a non-action item into an action")
+        existing.item = _merge_action_item(existing.item, item, source=source)
+    elif earlier_type not in (None, "") and item_type not in (None, "", earlier_type):
+        raise SSEParseError(f"{source} changed an output item type")
+    else:
+        existing.item = dict(item)
+    existing.done = True
+
+
+_STREAM_TEXT_FIELDS = {
+    "function_call": ("arguments", "function-call arguments", "non-call"),
+    "custom_tool_call": ("input", "custom-tool input", "non-custom"),
+}
+
+
+def _record_output_text(
+    items: dict[int, _StreamedItem], event: dict, kind: str
+) -> None:
+    key, label, target = _STREAM_TEXT_FIELDS[kind]
+    index = _output_index(event)
+    state = items.setdefault(index, _StreamedItem({"type": kind, key: ""}))
+    if event["type"].endswith(".done"):
+        state.finish_text(event, index=index, kind=kind, key=key, label=label)
+    else:
+        state.extend_text(
+            event, index=index, kind=kind, key=key, label=label, target=target
+        )
+
+
 def reassemble(events: list[dict]) -> dict:
     """Reassemble Responses API events with monotonic tool-call evidence."""
     response: dict[str, Any] = {"object": "response", "output": [], "usage": {}}
-    streamed_output: dict[int, dict] = {}
-    started: set[int] = set()
-    item_done: set[int] = set()
-    arguments_done: set[int] = set()
-    custom_input_done: set[int] = set()
+    streamed_output: dict[int, _StreamedItem] = {}
     final_response: dict | None = None
 
     for event in events:
@@ -482,137 +567,18 @@ def reassemble(events: list[dict]) -> dict:
             response.update(
                 {key: value for key, value in partial.items() if key != "output"}
             )
-        elif event_type == "response.output_item.added":
-            index = _output_index(event, len(streamed_output))
-            item = event.get("item")
-            if not isinstance(item, dict):
-                raise SSEParseError("response.output_item.added is missing an item")
-            if index in started:
-                raise SSEParseError(
-                    f"duplicate response.output_item.added for output index {index}"
-                )
-            started.add(index)
-            streamed_output[index] = dict(item)
-        elif event_type == "response.output_item.done":
-            index = _output_index(event, len(streamed_output))
-            item = event.get("item")
-            if not isinstance(item, dict):
-                raise SSEParseError("response.output_item.done is missing an item")
-            if index in item_done:
-                raise SSEParseError(
-                    f"duplicate response.output_item.done for output index {index}"
-                )
-            existing = streamed_output.get(index)
-            existing_type = existing.get("type") if existing is not None else None
-            item_type = item.get("type")
-            if existing is not None and (
-                existing_type in _ACTION_OUTPUT_TYPES
-                or item_type in _ACTION_OUTPUT_TYPES
-            ):
-                if existing_type not in _ACTION_OUTPUT_TYPES:
-                    raise SSEParseError(
-                        "response.output_item.done changed a non-action item "
-                        "into an action"
-                    )
-                streamed_output[index] = _merge_action_item(
-                    existing, item, source="response.output_item.done"
-                )
-            elif (
-                existing is not None
-                and existing_type not in (None, "")
-                and item_type not in (None, "", existing_type)
-            ):
-                raise SSEParseError(
-                    "response.output_item.done changed an output item type"
-                )
-            else:
-                streamed_output[index] = dict(item)
-            started.add(index)
-            item_done.add(index)
-        elif event_type == "response.function_call_arguments.delta":
-            index = _output_index(event)
-            if index in item_done or index in arguments_done:
-                raise SSEParseError(
-                    f"function-call arguments continued after completion at index {index}"
-                )
-            delta = event.get("delta")
-            if not isinstance(delta, str):
-                raise SSEParseError("function-call argument delta must be a string")
-            item = streamed_output.setdefault(
-                index, {"type": "function_call", "arguments": ""}
-            )
-            if item.get("type") != "function_call":
-                raise SSEParseError(
-                    f"function-call arguments targeted non-call output index {index}"
-                )
-            existing_arguments = item.get("arguments", "")
-            if not isinstance(existing_arguments, str):
-                raise SSEParseError("function-call arguments changed representation")
-            item["arguments"] = existing_arguments + delta
-            started.add(index)
-        elif event_type == "response.function_call_arguments.done":
-            index = _output_index(event)
-            if index in arguments_done:
-                raise SSEParseError(
-                    f"duplicate function-call arguments completion at index {index}"
-                )
-            arguments = event.get("arguments")
-            if not isinstance(arguments, str):
-                raise SSEParseError(
-                    "response.function_call_arguments.done is missing arguments"
-                )
-            existing = streamed_output.setdefault(
-                index, {"type": "function_call", "arguments": ""}
-            )
-            streamed_output[index] = _merge_function_call(
-                existing,
-                {"type": "function_call", "arguments": arguments},
-                source="response.function_call_arguments.done",
-            )
-            started.add(index)
-            arguments_done.add(index)
-        elif event_type == "response.custom_tool_call_input.delta":
-            index = _output_index(event)
-            if index in item_done or index in custom_input_done:
-                raise SSEParseError(
-                    f"custom-tool input continued after completion at index {index}"
-                )
-            delta = event.get("delta")
-            if not isinstance(delta, str):
-                raise SSEParseError("custom-tool input delta must be a string")
-            item = streamed_output.setdefault(
-                index, {"type": "custom_tool_call", "input": ""}
-            )
-            if item.get("type") != "custom_tool_call":
-                raise SSEParseError(
-                    f"custom-tool input targeted non-custom output index {index}"
-                )
-            existing_input = item.get("input", "")
-            if not isinstance(existing_input, str):
-                raise SSEParseError("custom-tool input changed representation")
-            item["input"] = existing_input + delta
-            started.add(index)
-        elif event_type == "response.custom_tool_call_input.done":
-            index = _output_index(event)
-            if index in custom_input_done:
-                raise SSEParseError(
-                    f"duplicate custom-tool input completion at index {index}"
-                )
-            input_value = event.get("input")
-            if not isinstance(input_value, str):
-                raise SSEParseError(
-                    "response.custom_tool_call_input.done is missing input"
-                )
-            existing = streamed_output.setdefault(
-                index, {"type": "custom_tool_call", "input": ""}
-            )
-            streamed_output[index] = _merge_action_item(
-                existing,
-                {"type": "custom_tool_call", "input": input_value},
-                source="response.custom_tool_call_input.done",
-            )
-            started.add(index)
-            custom_input_done.add(index)
+        elif event_type in ("response.output_item.added", "response.output_item.done"):
+            _record_output_item(streamed_output, event)
+        elif event_type in (
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+        ):
+            _record_output_text(streamed_output, event, "function_call")
+        elif event_type in (
+            "response.custom_tool_call_input.delta",
+            "response.custom_tool_call_input.done",
+        ):
+            _record_output_text(streamed_output, event, "custom_tool_call")
         elif event_type == "response.completed":
             completed = event.get("response")
             if not isinstance(completed, dict):
@@ -623,6 +589,14 @@ def reassemble(events: list[dict]) -> dict:
 
     if final_response is not None:
         response.update(final_response)
+    response["output"] = _reconcile_output(streamed_output, final_response)
+    return response
+
+
+def _reconcile_output(
+    streamed_output: dict[int, _StreamedItem], final_response: dict | None
+) -> list[dict]:
+    if final_response is not None:
         raw_final_output = final_response.get("output", [])
         if not isinstance(raw_final_output, list) or not all(
             isinstance(item, dict) for item in raw_final_output
@@ -631,13 +605,14 @@ def reassemble(events: list[dict]) -> dict:
         final_output = [dict(item) for item in raw_final_output]
     else:
         final_output = [
-            dict(streamed_output[index]) for index in sorted(streamed_output)
+            dict(streamed_output[index].item) for index in sorted(streamed_output)
         ]
 
     # Output indices are part of the Responses stream protocol. A completed
     # response cannot rewrite an item at a previously announced index into a
     # different kind of evidence.
-    for index, streamed in streamed_output.items():
+    for index, state in streamed_output.items():
+        streamed = state.item
         if index >= len(final_output):
             continue
         streamed_type = streamed.get("type")
@@ -652,13 +627,13 @@ def reassemble(events: list[dict]) -> dict:
             )
 
     for index in sorted(streamed_output):
-        streamed = streamed_output[index]
+        state = streamed_output[index]
+        streamed = state.item
         if streamed.get("type") not in _ACTION_OUTPUT_TYPES:
             continue
         match = _matching_final_action(streamed, index, final_output)
         if match is None:
-            completed_by_delta = index in arguments_done or index in custom_input_done
-            if index not in item_done and not completed_by_delta:
+            if not state.done and not state.completed_fields:
                 raise SSEParseError(
                     f"incomplete streamed action at output index {index}"
                 )
@@ -675,12 +650,13 @@ def reassemble(events: list[dict]) -> dict:
         final_output[match] = merged
 
     for index in sorted(streamed_output):
-        streamed = streamed_output[index]
+        state = streamed_output[index]
+        streamed = state.item
         if streamed.get("type") not in _ACTION_RESULT_OUTPUT_TYPES:
             continue
         if index < len(final_output):
             continue
-        if index not in item_done:
+        if not state.done:
             raise SSEParseError(
                 f"incomplete streamed action result at output index {index}"
             )
@@ -690,5 +666,4 @@ def reassemble(events: list[dict]) -> dict:
     for index, item in enumerate(final_output):
         _validate_responses_output_item(item, index=index)
 
-    response["output"] = final_output
-    return response
+    return final_output

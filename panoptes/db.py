@@ -645,6 +645,12 @@ def _chain_disabled(conn: sqlite3.Connection) -> bool:
     )
 
 
+def _chain_failure(
+    result: dict[str, Any], message: str, event_id: str | None = None
+) -> dict[str, Any]:
+    return {**result, "error": message, "broken_event_id": event_id}
+
+
 def _unchained_report(
     legacy_events: int,
     error: str | None = None,
@@ -1404,193 +1410,182 @@ class AuditDB:
         return result
 
     def _verify_chain(self) -> dict[str, Any]:
-        with self._connection() as conn:
+        with self._connection() as conn, conn:
+            conn.execute("BEGIN")
+            return self._verify_chain_snapshot(conn)
+
+    def _verify_chain_snapshot(self, conn: sqlite3.Connection) -> dict[str, Any]:
+        total = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        version = _schema_version_of(conn)
+        if not self._chain_storage_present(conn):
+            if version >= 4:
+                return _unchained_report(
+                    total,
+                    "Hash-chain storage is missing from a chained database",
+                    chain="broken",
+                )
+            return _unchained_report(
+                total,
+                "No hash chain: this database predates the hash chain",
+            )
+        meta = _read_chain_meta(conn)
+        partial_count = conn.execute(
+            """
+            SELECT COUNT(*) FROM events
+            WHERE (prev_hash IS NULL AND event_hash IS NOT NULL)
+               OR (prev_hash IS NOT NULL AND event_hash IS NULL)
+            """
+        ).fetchone()[0]
+        chained_count = conn.execute(
+            "SELECT COUNT(*) FROM events "
+            "WHERE prev_hash IS NOT NULL AND event_hash IS NOT NULL"
+        ).fetchone()[0]
+        legacy_count = total - chained_count - partial_count
+
+        disabled = _chain_disabled(conn)
+        if meta and disabled:
+            # Anyone with write access can add the marker; a chain and
+            # a "no chain" claim together is never a healthy file.
+            return _unchained_report(
+                legacy_count,
+                "Database records both a hash chain and a disabled chain",
+                chain="broken",
+            )
+        if not meta:
+            if partial_count or chained_count:
+                # Hashes without metadata: the chain was stripped.
+                report = _unchained_report(
+                    legacy_count,
+                    "Hashed events exist without hash-chain metadata",
+                    chain="broken",
+                )
+            elif disabled:
+                report = _unchained_report(
+                    legacy_count,
+                    "No hash chain: this database was created unchained",
+                )
+            elif version >= 4:
+                # The writer refuses to open this file for the same
+                # reason: every schema-4+ build recorded its chain.
+                report = _unchained_report(
+                    legacy_count,
+                    "Hash-chain metadata is missing from a chained database",
+                    chain="broken",
+                )
+            else:
+                report = _unchained_report(
+                    legacy_count,
+                    "Events exist but the hash chain is not initialized"
+                    if total
+                    else "No hash chain has been started",
+                )
+            return report
+
+        try:
+            checkpoint = _checkpoint_from_meta(meta)
+        except ChainIntegrityError as exc:
+            return {
+                "valid": False,
+                "initialized": True,
+                "checked_events": 0,
+                "broken_event_id": None,
+                "error": str(exc),
+            }
+
+        result = {
+            **checkpoint,
+            "valid": False,
+            "checked_events": 0,
+            "broken_event_id": None,
+            "error": None,
+        }
+
+        if (
+            checkpoint["format_version"] != _CHAIN_FORMAT_VERSION
+            or checkpoint["algorithm"] != _CHAIN_ALGORITHM
+        ):
+            return _chain_failure(result, "Unsupported hash-chain format or algorithm")
+        if partial_count:
+            return _chain_failure(result, "Found events with only one hash-chain field")
+        if chained_count != checkpoint["event_count"]:
+            return _chain_failure(
+                result, "Hash-chain event count does not match metadata"
+            )
+        if legacy_count != checkpoint["legacy_event_count"]:
+            return _chain_failure(
+                result, "Unchained event count changed after chain start"
+            )
+
+        rows = conn.execute(
+            f"SELECT {self._payload_select}, prev_hash, event_hash FROM events "
+            "WHERE prev_hash IS NOT NULL AND event_hash IS NOT NULL"
+        ).fetchall()
+        return self._verify_chain_links(rows, checkpoint, result)
+
+    @staticmethod
+    def _verify_chain_links(
+        rows: list[sqlite3.Row],
+        checkpoint: dict[str, Any],
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        by_prev: dict[str, sqlite3.Row] = {}
+        for candidate in rows:
+            prev_hash = candidate["prev_hash"]
+            if prev_hash in by_prev:
+                return _chain_failure(
+                    result,
+                    "Hash-chain fork: multiple events share one predecessor",
+                    candidate["event_id"],
+                )
+            by_prev[prev_hash] = candidate
+
+        current = checkpoint["anchor"]
+        first_event_id: str | None = None
+        last_event_id: str | None = None
+        visited: set = set()
+        for _ in range(checkpoint["event_count"]):
+            row = by_prev.get(current)
+            if row is None:
+                return _chain_failure(result, "Hash-chain link is missing")
+            event_id = row["event_id"]
             try:
-                conn.execute("BEGIN")
-                total = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-                version = _schema_version_of(conn)
-                if not self._chain_storage_present(conn):
-                    conn.commit()
-                    if version >= 4:
-                        return _unchained_report(
-                            total,
-                            "Hash-chain storage is missing from a chained database",
-                            chain="broken",
-                        )
-                    return _unchained_report(
-                        total,
-                        "No hash chain: this database predates the hash chain",
-                    )
-                meta = _read_chain_meta(conn)
-                partial_count = conn.execute(
-                    """
-                    SELECT COUNT(*) FROM events
-                    WHERE (prev_hash IS NULL AND event_hash IS NOT NULL)
-                       OR (prev_hash IS NOT NULL AND event_hash IS NULL)
-                    """
-                ).fetchone()[0]
-                chained_count = conn.execute(
-                    "SELECT COUNT(*) FROM events "
-                    "WHERE prev_hash IS NOT NULL AND event_hash IS NOT NULL"
-                ).fetchone()[0]
-                legacy_count = total - chained_count - partial_count
+                expected = _event_hash(current, _canonical_payload_from_row(row))
+            except Exception as exc:
+                return _chain_failure(
+                    result,
+                    f"Stored event cannot be canonicalized: {exc}",
+                    event_id,
+                )
+            if row["event_hash"] != expected:
+                return _chain_failure(result, "Canonical event hash mismatch", event_id)
+            rewritten = _rewritten_json_column(row)
+            if rewritten is not None:
+                return _chain_failure(
+                    result,
+                    f"Stored {rewritten} JSON was rewritten after hashing",
+                    event_id,
+                )
+            if row["event_hash"] in visited:
+                return _chain_failure(result, "Hash-chain cycle detected", event_id)
+            visited.add(row["event_hash"])
+            first_event_id = first_event_id or event_id
+            last_event_id = event_id
+            current = row["event_hash"]
+            result["checked_events"] += 1
 
-                disabled = _chain_disabled(conn)
-                if meta and disabled:
-                    # Anyone with write access can add the marker; a chain and
-                    # a "no chain" claim together is never a healthy file.
-                    conn.commit()
-                    return _unchained_report(
-                        legacy_count,
-                        "Database records both a hash chain and a disabled chain",
-                        chain="broken",
-                    )
-                if not meta:
-                    if partial_count or chained_count:
-                        # Hashes without metadata: the chain was stripped.
-                        report = _unchained_report(
-                            legacy_count,
-                            "Hashed events exist without hash-chain metadata",
-                            chain="broken",
-                        )
-                    elif disabled:
-                        report = _unchained_report(
-                            legacy_count,
-                            "No hash chain: this database was created unchained",
-                        )
-                    elif version >= 4:
-                        # The writer refuses to open this file for the same
-                        # reason: every schema-4+ build recorded its chain.
-                        report = _unchained_report(
-                            legacy_count,
-                            "Hash-chain metadata is missing from a chained database",
-                            chain="broken",
-                        )
-                    else:
-                        report = _unchained_report(
-                            legacy_count,
-                            "Events exist but the hash chain is not initialized"
-                            if total
-                            else "No hash chain has been started",
-                        )
-                    conn.commit()
-                    return report
+        if len(visited) != len(rows):
+            return _chain_failure(result, "Hash-chain contains unreachable events")
+        if current != checkpoint["head"]:
+            return _chain_failure(
+                result, "Computed hash-chain head does not match metadata"
+            )
+        if first_event_id != checkpoint["first_event_id"]:
+            return _chain_failure(result, "First chained event does not match metadata")
+        if last_event_id != checkpoint["last_event_id"]:
+            return _chain_failure(result, "Last chained event does not match metadata")
 
-                try:
-                    checkpoint = _checkpoint_from_meta(meta)
-                except ChainIntegrityError as exc:
-                    conn.commit()
-                    return {
-                        "valid": False,
-                        "initialized": True,
-                        "checked_events": 0,
-                        "broken_event_id": None,
-                        "error": str(exc),
-                    }
-
-                result = {
-                    **checkpoint,
-                    "valid": False,
-                    "checked_events": 0,
-                    "broken_event_id": None,
-                    "error": None,
-                }
-
-                def fail(message: str, event_id: str | None = None) -> dict[str, Any]:
-                    result["error"] = message
-                    result["broken_event_id"] = event_id
-                    return result
-
-                if (
-                    checkpoint["format_version"] != _CHAIN_FORMAT_VERSION
-                    or checkpoint["algorithm"] != _CHAIN_ALGORITHM
-                ):
-                    conn.commit()
-                    return fail("Unsupported hash-chain format or algorithm")
-                if partial_count:
-                    conn.commit()
-                    return fail("Found events with only one hash-chain field")
-                if chained_count != checkpoint["event_count"]:
-                    conn.commit()
-                    return fail("Hash-chain event count does not match metadata")
-                if legacy_count != checkpoint["legacy_event_count"]:
-                    conn.commit()
-                    return fail("Unchained event count changed after chain start")
-
-                columns = self._payload_select
-                rows = conn.execute(
-                    f"SELECT {columns}, prev_hash, event_hash FROM events "
-                    "WHERE prev_hash IS NOT NULL AND event_hash IS NOT NULL"
-                ).fetchall()
-                by_prev: dict[str, sqlite3.Row] = {}
-                for row in rows:
-                    prev_hash = row["prev_hash"]
-                    if prev_hash in by_prev:
-                        conn.commit()
-                        return fail(
-                            "Hash-chain fork: multiple events share one predecessor",
-                            row["event_id"],
-                        )
-                    by_prev[prev_hash] = row
-
-                current = checkpoint["anchor"]
-                first_event_id: str | None = None
-                last_event_id: str | None = None
-                visited: set = set()
-                for _ in range(checkpoint["event_count"]):
-                    row = by_prev.get(current)
-                    if row is None:
-                        conn.commit()
-                        return fail("Hash-chain link is missing")
-                    event_id = row["event_id"]
-                    try:
-                        expected = _event_hash(
-                            current, _canonical_payload_from_row(row)
-                        )
-                    except Exception as exc:
-                        conn.commit()
-                        return fail(
-                            f"Stored event cannot be canonicalized: {exc}",
-                            event_id,
-                        )
-                    if row["event_hash"] != expected:
-                        conn.commit()
-                        return fail("Canonical event hash mismatch", event_id)
-                    rewritten = _rewritten_json_column(row)
-                    if rewritten is not None:
-                        conn.commit()
-                        return fail(
-                            f"Stored {rewritten} JSON was rewritten after hashing",
-                            event_id,
-                        )
-                    if row["event_hash"] in visited:
-                        conn.commit()
-                        return fail("Hash-chain cycle detected", event_id)
-                    visited.add(row["event_hash"])
-                    first_event_id = first_event_id or event_id
-                    last_event_id = event_id
-                    current = row["event_hash"]
-                    result["checked_events"] += 1
-
-                if len(visited) != len(rows):
-                    conn.commit()
-                    return fail("Hash-chain contains unreachable events")
-                if current != checkpoint["head"]:
-                    conn.commit()
-                    return fail("Computed hash-chain head does not match metadata")
-                if first_event_id != checkpoint["first_event_id"]:
-                    conn.commit()
-                    return fail("First chained event does not match metadata")
-                if last_event_id != checkpoint["last_event_id"]:
-                    conn.commit()
-                    return fail("Last chained event does not match metadata")
-
-                result["valid"] = True
-                conn.commit()
-                return result
-            except sqlite3.Error:
-                conn.rollback()
-                raise
+        result["valid"] = True
+        return result
 
     def verify_checkpoint(self, checkpoint: dict[str, Any]) -> dict[str, Any]:
         """Prove that an external checkpoint is an exact prefix of this chain.
