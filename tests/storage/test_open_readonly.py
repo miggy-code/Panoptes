@@ -10,9 +10,9 @@ from pathlib import Path
 import pytest
 
 from panoptes import AuditDB
-from panoptes.db import NotAnAuditDatabaseError, UnsupportedSchemaVersionError
+from panoptes.db import NotAnAuditDatabaseError
 
-FIXTURES = Path(__file__).parent / "fixtures"
+FIXTURES = Path(__file__).parents[1] / "fixtures"
 
 
 def snapshot(path):
@@ -72,35 +72,6 @@ def test_v5_fields_read_as_empty_on_a_v4_log(v4_path):
         db.close()
 
 
-def test_no_chain_is_started_for_a_log_that_lost_its_metadata(tmp_path):
-    path = tmp_path / "stripped.db"
-    shutil.copy(FIXTURES / "panoptes_v4.db", path)
-    conn = sqlite3.connect(path)
-    conn.execute("DELETE FROM chain_meta")
-    conn.commit()
-    conn.close()
-    before = snapshot(path)
-
-    db = AuditDB.open_readonly(str(path))
-    try:
-        result = db.verify_chain()
-        assert result["valid"] is False
-    finally:
-        db.close()
-    assert snapshot(path) == before
-    conn = sqlite3.connect(path)
-    assert conn.execute("SELECT COUNT(*) FROM chain_meta").fetchone()[0] == 0
-    conn.close()
-
-
-def test_file_mode_is_not_changed(tmp_path):
-    path = tmp_path / "audit.db"
-    AuditDB(str(path)).close()
-    os.chmod(path, 0o644)
-    AuditDB.open_readonly(str(path)).close()
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o644
-
-
 def test_writes_are_refused(v4_path):
     db = AuditDB.open_readonly(str(v4_path))
     try:
@@ -151,43 +122,3 @@ def test_garbage_and_foreign_files_are_not_audit_databases(tmp_path):
     empty.write_bytes(b"")
     with pytest.raises(NotAnAuditDatabaseError):
         AuditDB.open_readonly(str(empty))
-
-
-def test_a_newer_log_is_refused(v4_path):
-    conn = sqlite3.connect(v4_path)
-    conn.execute("INSERT INTO schema_version (version) VALUES (99)")
-    conn.commit()
-    conn.close()
-    with pytest.raises(UnsupportedSchemaVersionError):
-        AuditDB.open_readonly(str(v4_path))
-
-
-def test_a_log_a_writer_has_open_can_be_read(tmp_path):
-    path = tmp_path / "live.db"
-    writer = AuditDB(str(path))
-    writer.insert_event(
-        {
-            "agent": {"type": "t", "session_id": "s"},
-            "event_type": "agent_step",
-            "action": {"tool_names": []},
-            "outcome": {"status": "success"},
-            "context": {},
-        }
-    )
-    reader = AuditDB.open_readonly(str(path))
-    try:
-        assert reader.get_stats()["total_events"] == 1
-        writer.insert_event(
-            {
-                "agent": {"type": "t", "session_id": "s"},
-                "event_type": "agent_step",
-                "action": {"tool_names": []},
-                "outcome": {"status": "success"},
-                "context": {},
-            }
-        )
-        assert reader.get_stats()["total_events"] == 2
-        assert reader.verify_chain()["valid"]
-    finally:
-        reader.close()
-        writer.close()

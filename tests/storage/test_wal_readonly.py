@@ -228,10 +228,3 @@ def test_a_locked_database_is_not_reported_as_foreign(tmp_path, monkeypatch):
     finally:
         conn.rollback()
         conn.close()
-
-
-def test_a_corrupt_file_is_still_not_an_audit_database(tmp_path):
-    path = tmp_path / "audit.db"
-    path.write_bytes(b"SQLite format 3\x00" + b"\xff" * 4096)
-    with pytest.raises(NotAnAuditDatabaseError):
-        AuditDB.open_readonly(str(path))

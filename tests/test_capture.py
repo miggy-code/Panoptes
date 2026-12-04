@@ -115,17 +115,6 @@ def test_proxy_events_declare_observation_boundary() -> None:
 def test_hermes_concurrent_steps_get_distinct_turn_numbers() -> None:
     import threading
 
-    class _Context:
-        def __init__(self):
-            self.handlers = {}
-
-        def on(self, name):
-            def register(fn):
-                self.handlers[name] = fn
-                return fn
-
-            return register
-
     barrier = threading.Barrier(2)
 
     class _Step(dict):
@@ -138,7 +127,7 @@ def test_hermes_concurrent_steps_get_distinct_turn_numbers() -> None:
         plugin = AuditPlugin(
             db_path=os.path.join(directory, "audit.db"),
         )
-        ctx = _Context()
+        ctx = _HermesContext()
         plugin.register(ctx)
         ctx.handlers["agent:start"]({"session_id": "s1", "run_id": "r1"})
 
@@ -174,22 +163,11 @@ def test_hermes_concurrent_steps_get_distinct_turn_numbers() -> None:
 
 
 def test_hermes_single_tool_name_string_is_not_split_into_characters() -> None:
-    class _Context:
-        def __init__(self):
-            self.handlers = {}
-
-        def on(self, name):
-            def register(fn):
-                self.handlers[name] = fn
-                return fn
-
-            return register
-
     with tempfile.TemporaryDirectory() as directory:
         plugin = AuditPlugin(
             db_path=os.path.join(directory, "audit.db"),
         )
-        ctx = _Context()
+        ctx = _HermesContext()
         plugin.register(ctx)
         ctx.handlers["agent:start"]({"session_id": "s1", "run_id": "r1"})
         ctx.handlers["agent:step"](
@@ -208,22 +186,11 @@ def test_hermes_single_tool_name_string_is_not_split_into_characters() -> None:
 
 
 def test_hermes_emits_exactly_one_event_for_each_lifecycle_step() -> None:
-    class _Context:
-        def __init__(self):
-            self.handlers = {}
-
-        def on(self, name):
-            def register(fn):
-                self.handlers[name] = fn
-                return fn
-
-            return register
-
     with tempfile.TemporaryDirectory() as directory:
         plugin = AuditPlugin(
             db_path=os.path.join(directory, "audit.db"),
         )
-        ctx = _Context()
+        ctx = _HermesContext()
         plugin.register(ctx)
         ctx.handlers["agent:start"]({"session_id": "s1", "run_id": "r1"})
         ctx.handlers["agent:step"](
@@ -252,17 +219,6 @@ def test_hermes_emits_exactly_one_event_for_each_lifecycle_step() -> None:
 
 
 def test_hermes_redacts_lifecycle_text_before_adapter_truncation() -> None:
-    class _Context:
-        def __init__(self):
-            self.handlers = {}
-
-        def on(self, name):
-            def register(fn):
-                self.handlers[name] = fn
-                return fn
-
-            return register
-
     private_key = (
         "-----BEGIN PRIVATE KEY-----" + ("A" * 800) + "-----END PRIVATE KEY-----"
     )
@@ -270,7 +226,7 @@ def test_hermes_redacts_lifecycle_text_before_adapter_truncation() -> None:
         plugin = AuditPlugin(
             db_path=os.path.join(directory, "audit.db"),
         )
-        ctx = _Context()
+        ctx = _HermesContext()
         plugin.register(ctx)
         ctx.handlers["agent:start"](
             {
@@ -295,22 +251,11 @@ def test_hermes_redacts_lifecycle_text_before_adapter_truncation() -> None:
 
 
 def test_hermes_concurrent_sessions_do_not_cross_attribute() -> None:
-    class _Context:
-        def __init__(self):
-            self.handlers = {}
-
-        def on(self, name):
-            def register(fn):
-                self.handlers[name] = fn
-                return fn
-
-            return register
-
     with tempfile.TemporaryDirectory() as directory:
         plugin = AuditPlugin(
             db_path=os.path.join(directory, "audit.db"),
         )
-        ctx = _Context()
+        ctx = _HermesContext()
         plugin.register(ctx)
         ctx.handlers["agent:start"]({"session_id": "s1", "run_id": "r1"})
         ctx.handlers["agent:start"]({"session_id": "s2", "run_id": "r2"})
@@ -446,17 +391,6 @@ def test_hermes_active_session_tracking_is_hard_capped_and_auditable(
 
 
 def test_hermes_lifecycle_write_failures_are_observational_and_cleanup_state() -> None:
-    class _Context:
-        def __init__(self):
-            self.handlers = {}
-
-        def on(self, name):
-            def register(fn):
-                self.handlers[name] = fn
-                return fn
-
-            return register
-
     class _FailingDB:
         def insert_event(self, event):
             raise OSError("disk full")
@@ -467,7 +401,7 @@ def test_hermes_lifecycle_write_failures_are_observational_and_cleanup_state() -
         )
         plugin.db.close()
         plugin.db = _FailingDB()
-        ctx = _Context()
+        ctx = _HermesContext()
         plugin.register(ctx)
 
         ctx.handlers["agent:start"]({"session_id": "s1", "run_id": "r1"})

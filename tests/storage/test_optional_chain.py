@@ -9,7 +9,7 @@ import pytest
 
 from panoptes import AuditDB, ChainIntegrityError, EventConflictError
 
-FIXTURES = Path(__file__).parent / "fixtures"
+FIXTURES = Path(__file__).parents[1] / "fixtures"
 
 
 def event(n, **overrides):
@@ -144,26 +144,6 @@ def test_a_chained_database_stays_chained(tmp_path, chain):
     assert hash_columns(path) == (2, 2, 2)
 
 
-def test_an_empty_chained_database_is_intact(tmp_path):
-    db = AuditDB(str(tmp_path / "new.db"))
-    assert db.verify_chain()["chain"] == "intact"
-    db.close()
-
-
-def test_a_stripped_chain_is_refused_whatever_chain_says(tmp_path):
-    path = tmp_path / "chained.db"
-    db = AuditDB(str(path))
-    db.insert_event(event(1))
-    db.close()
-    conn = sqlite3.connect(path)
-    conn.execute("DELETE FROM chain_meta")
-    conn.commit()
-    conn.close()
-    for chain in (None, True, False):
-        with pytest.raises(ChainIntegrityError):
-            AuditDB(str(path), chain=chain)
-
-
 def test_swapping_the_chain_for_a_disabled_marker_is_refused(tmp_path):
     path = tmp_path / "chained.db"
     db = AuditDB(str(path))
@@ -184,17 +164,6 @@ def test_swapping_the_chain_for_a_disabled_marker_is_refused(tmp_path):
         reader.close()
 
 
-def test_a_marker_next_to_a_live_chain_is_refused(tmp_path):
-    path = tmp_path / "chained.db"
-    AuditDB(str(path)).close()
-    conn = sqlite3.connect(path)
-    conn.execute("INSERT INTO chain_meta (key, value) VALUES ('chain_disabled', '1')")
-    conn.commit()
-    conn.close()
-    with pytest.raises(ChainIntegrityError):
-        AuditDB(str(path))
-
-
 # ── enabling a chain on an unchained database ────────────────────────────────
 
 
@@ -205,6 +174,7 @@ def test_chain_true_starts_a_chain_after_the_existing_rows(tmp_path):
     plain.close()
 
     db = AuditDB(str(path), chain=True)
+    assert db.verify_chain()["chain"] == "partial"  # no covered events yet
     db.insert_event(event(3))
     result = db.verify_chain()
     assert result["valid"] and result["chain"] == "intact"

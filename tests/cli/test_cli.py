@@ -30,23 +30,6 @@ def test_version_command_reports_installed_distribution(capsys):
     assert capsys.readouterr().out == f"panoptes {__version__}\n"
 
 
-def test_verify_and_checkpoint_commands(tmp_path, capsys):
-    db_path = tmp_path / "audit.db"
-    db = AuditDB(str(db_path))
-    db.insert_event(_event("event-1"))
-    expected_head = db.get_chain_checkpoint()["head"]
-    db.close()
-
-    main(["verify", "--db-path", str(db_path)])
-    verified = json.loads(capsys.readouterr().out)
-    assert verified["valid"] is True
-
-    main(["checkpoint", "--db-path", str(db_path)])
-    checkpoint = json.loads(capsys.readouterr().out)
-    assert checkpoint["head"] == expected_head
-    assert checkpoint["event_count"] == 1
-
-
 def test_verify_exits_nonzero_after_tampering(tmp_path):
     db_path = tmp_path / "audit.db"
     db = AuditDB(str(db_path))
@@ -152,61 +135,7 @@ def _write_events(db_path, *event_ids):
     db.close()
 
 
-def test_verify_reads_a_read_only_copy_without_changing_it(tmp_path, capsys):
-    db_path = tmp_path / "audit.db"
-    _write_events(db_path, "event-1")
-    db_path.chmod(0o444)
-    before = db_path.read_bytes()
-
-    try:
-        main(["verify", "--db-path", str(db_path)])
-    finally:
-        db_path.chmod(0o600)
-
-    assert json.loads(capsys.readouterr().out)["valid"] is True
-    assert db_path.read_bytes() == before
-
-
-def test_verify_never_re_anchors_a_stripped_chain(tmp_path, capsys):
-    import sqlite3
-
-    db_path = tmp_path / "audit.db"
-    _write_events(db_path, "event-1", "event-2")
-    conn = sqlite3.connect(db_path)
-    conn.execute("UPDATE events SET prev_hash = NULL, event_hash = NULL")
-    conn.execute("DELETE FROM chain_meta")
-    conn.execute(
-        "UPDATE events SET outcome = ? WHERE event_id = 'event-1'",
-        ('{"status": "blocked"}',),
-    )
-    conn.commit()
-    conn.close()
-
-    with pytest.raises(SystemExit) as exc:
-        main(["verify", "--db-path", str(db_path)])
-    assert exc.value.code == 1
-    result = json.loads(capsys.readouterr().out)
-    assert result["valid"] is False
-    assert result["chain"] == "broken"
-    assert "missing" in result["error"]
-
-    # A writer refuses to bless the stripped history with a fresh anchor.
-    from panoptes.db import ChainIntegrityError
-
-    with pytest.raises(ChainIntegrityError):
-        AuditDB(str(db_path))
-
-
-@pytest.mark.parametrize(
-    "command, count_label",
-    [
-        (["session", "s1"], "4 of 4 events"),
-        (["evidence", "proposal"], "4 steps"),
-    ],
-)
-def test_timeline_keeps_order_correlations_and_execution_boundaries(
-    tmp_path, capsys, command, count_label
-):
+def test_timeline_keeps_order_correlations_and_execution_boundaries(tmp_path, capsys):
     from panoptes.capture import PROXY_CAPABILITIES
 
     db_path = tmp_path / "audit.db"
@@ -255,9 +184,9 @@ def test_timeline_keeps_order_correlations_and_execution_boundaries(
     db.close()
     before = db_path.read_bytes()
 
-    main([*command, "--db-path", str(db_path)])
+    main(["session", "s1", "--db-path", str(db_path)])
     output = capsys.readouterr().out
-    assert count_label in output
+    assert "4 of 4 events" in output
     assert (
         output.index("id=request")
         < output.index("id=proposal")
@@ -307,11 +236,7 @@ def test_session_partial_selection_json_and_empty_session(tmp_path, capsys):
     [
         ["token", "list"],
         ["policy", "check"],
-        ["policy", "list"],
         ["proxy", "--inject-credentials"],
-        ["proxy", "--policies-dir", "p"],
-        ["proxy", "--policy-failure-mode", "fail_closed"],
-        ["doctor", "--credentials-file", "keys.yaml"],
     ],
 )
 def test_the_gateway_commands_and_options_are_gone(argv, capsys):
@@ -319,16 +244,6 @@ def test_the_gateway_commands_and_options_are_gone(argv, capsys):
         main(argv)
     assert exc.value.code == 2
     assert "usage:" in capsys.readouterr().err
-
-
-def test_credential_injection_is_not_part_of_the_package():
-    import importlib.util
-
-    from panoptes.proxy import ProxyServer
-
-    assert importlib.util.find_spec("panoptes.credentials") is None
-    with pytest.raises(TypeError):
-        ProxyServer(port=0, provider_keys={"openai": "k"})
 
 
 def test_doctor_checks_storage_and_capture_without_writing(

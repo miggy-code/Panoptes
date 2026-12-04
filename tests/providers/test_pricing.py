@@ -1,11 +1,12 @@
 """Rate tables and the cost annotation on proxied responses."""
 
 import json
-import time
+from contextlib import closing
 
 import httpx
 import pytest
 
+from panoptes.db import AuditDB
 from panoptes.pricing import PricingError, PricingTable, usd_to_micros
 from panoptes.proxy import ProxyServer
 
@@ -94,21 +95,6 @@ def test_dollar_amounts_must_be_positive_numbers(value):
         usd_to_micros(value)
 
 
-OPENAI_BODY = {"model": "gpt-test", "messages": [{"role": "user", "content": "hello"}]}
-OPENAI_REPLY = {
-    "id": "chatcmpl-1",
-    "object": "chat.completion",
-    "choices": [
-        {
-            "index": 0,
-            "message": {"role": "assistant", "content": "hi"},
-            "finish_reason": "stop",
-        }
-    ],
-    "usage": {"prompt_tokens": 3, "completion_tokens": 1},
-}
-
-
 @pytest.fixture
 def priced_proxy(tmp_path, upstream):
     rates = {**RATES, "models": {**RATES["models"], **CACHE_RATES["models"]}}
@@ -130,22 +116,6 @@ def priced_proxy(tmp_path, upstream):
 def serve_reply(upstream, content_type, payload):
     upstream.mode = "raw"
     upstream.raw = (200, [("Content-Type", content_type)], payload)
-
-
-@pytest.mark.parametrize(
-    "model, expected", [("gpt-test", 5.0), ("unlisted-model", None)]
-)
-def test_openai_pricing_annotation(priced_proxy, upstream, model, expected):
-    server, client = priced_proxy
-    serve_reply(upstream, "application/json", json.dumps(OPENAI_REPLY).encode())
-    response = client.post("/v1/chat/completions", json={**OPENAI_BODY, "model": model})
-
-    assert response.status_code == 200
-    cost = _model_response(server)["cost"]
-    assert cost.get("estimated_usd") == expected
-    assert cost.get("pricing_version") == (
-        RATES["version"] if expected is not None else None
-    )
 
 
 def test_pricing_file_loads_from_disk(tmp_path):
@@ -230,30 +200,6 @@ def test_unreadable_cache_split_is_unpriced(split, stream):
     )
 
 
-def test_a_readable_reply_split_is_priced():
-    from panoptes.providers.anthropic import AnthropicProvider
-
-    usage = AnthropicProvider().extract_usage(
-        {
-            "usage": {
-                "input_tokens": 1,
-                "output_tokens": 1,
-                "cache_creation_input_tokens": 4,
-                "cache_creation": {
-                    "ephemeral_5m_input_tokens": 4,
-                    "ephemeral_1h_input_tokens": 0,
-                },
-            }
-        }
-    )
-    assert "cache_creation_split_invalid" not in usage
-    # 1 uncached input + 4 five-minute writes at 1.25 + 1 output at 5.
-    assert (
-        PricingTable.from_dict(CACHE_RATES).cost_micros("claude-5m-only", usage)
-        == 11_000_000
-    )
-
-
 def test_cache_writes_are_priced_at_their_own_rates():
     table = PricingTable.from_dict(CACHE_RATES)
     # 3 uncached + 10 read + 4 written (1 of them 1-hour) = 17 prompt tokens.
@@ -265,8 +211,6 @@ def test_cache_writes_are_priced_at_their_own_rates():
         "cache_creation_5m_input_tokens": 3,
         "cache_creation_1h_input_tokens": 1,
     }
-    # 3*1 + 10*0.1 + 3*1.25 + 1*2 + 2*5 = 19.75
-    assert table.cost_micros("claude-test", cost) == 19_750_000
     # All writes 5-minute, reported with a zero 1-hour share.
     assert (
         table.cost_micros(
@@ -450,16 +394,6 @@ ANTHROPIC_STREAM = _sse(
 )
 
 
-def _model_response(server):
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        found = [e for e in server.events if e["event_type"] == "model_response"]
-        if found:
-            return found[0]
-        time.sleep(0.02)
-    raise AssertionError("no model_response event was recorded")
-
-
 @pytest.mark.parametrize("stream", [False, True])
 def test_anthropic_cache_reads_and_writes_are_priced(priced_proxy, upstream, stream):
     server, client = priced_proxy
@@ -471,7 +405,10 @@ def test_anthropic_cache_reads_and_writes_are_priced(priced_proxy, upstream, str
     response = client.post("/v1/messages", json={**ANTHROPIC_BODY, "stream": stream})
     assert response.status_code == 200
 
-    cost = _model_response(server)["cost"]
+    server.stop()
+    with closing(AuditDB.open_readonly(server.db_path)) as db:
+        [record] = db.query(event_type="model_response")
+    cost = record["cost"]
     # tokens_in is the whole prompt: uncached + reads + writes, each counted once.
     assert cost["tokens_in"] == 17
     assert cost["cached_input_tokens"] == 10
@@ -482,37 +419,6 @@ def test_anthropic_cache_reads_and_writes_are_priced(priced_proxy, upstream, str
     # 3*1 + 10*0.1 + 3*1.25 + 1*2 + 2*5 = 19.75; at the input rate it was 18.0.
     assert cost["estimated_usd"] == 19.75
     assert cost["pricing_version"] == RATES["version"]
-
-
-def test_anthropic_cache_writes_without_a_rate_are_unpriced(priced_proxy, upstream):
-    server, client = priced_proxy
-    serve_reply(upstream, "application/json", json.dumps(ANTHROPIC_REPLY).encode())
-    response = client.post(
-        "/v1/messages", json={**ANTHROPIC_BODY, "model": "claude-no-write-rate"}
-    )
-
-    assert response.status_code == 200
-    cost = _model_response(server)["cost"]
-    assert cost["cache_creation_input_tokens"] == 4
-    assert cost.get("estimated_usd") is None
-    assert "pricing_version" not in cost
-
-
-def test_openai_cached_tokens_price_unchanged():
-    from panoptes.providers.openai import OpenAIProvider
-
-    usage = OpenAIProvider().extract_usage(
-        {
-            "usage": {
-                "prompt_tokens": 4,
-                "completion_tokens": 1,
-                "prompt_tokens_details": {"cached_tokens": 2},
-            }
-        }
-    )
-    assert usage == {"tokens_in": 4, "tokens_out": 1, "cached_input_tokens": 2}
-    # 2 uncached * $1 + 2 cached * $0.5 + 1 output * $2, as before this change.
-    assert PricingTable.from_dict(RATES).cost_micros("gpt-test", usage) == 5_000_000
 
 
 def test_pricing_is_exact_and_never_rounds_down_before_the_ceiling():

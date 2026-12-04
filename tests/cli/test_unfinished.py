@@ -10,7 +10,7 @@ from panoptes.db import AuditDB
 from panoptes.hooks import ProxyHooks, Reject
 from panoptes.proxy import ProxyServer
 
-from fake_upstream import BODY
+from fake_upstream import BODY, FakeUpstream
 
 LATER = "9999-01-01T00:00:00.000Z"
 
@@ -48,17 +48,27 @@ def send(store_or_path, hooks=None, *, stream=False):
         server.stop()
 
 
-@pytest.fixture
-def audit(tmp_path, upstream):
+@pytest.fixture(scope="module")
+def audit(tmp_path_factory):
     """Two finished exchanges, one refused, and two without a response."""
-    path = tmp_path / "audit.db"
-    send(path)
-    send(path, stream=True)
-    send(path, RejectAll())
-    lossy = LosesResponses(path)
-    send(lossy)
-    send(lossy, stream=True)
-    lossy.db.close()
+    path = tmp_path_factory.mktemp("unfinished") / "audit.db"
+    upstream = FakeUpstream()
+    try:
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv(
+                "PANOPTES_UPSTREAM_ANTHROPIC", f"http://127.0.0.1:{upstream.port}"
+            )
+            send(path)
+            send(path, stream=True)
+            send(path, RejectAll())
+            lossy = LosesResponses(path)
+            try:
+                send(lossy)
+                send(lossy, stream=True)
+            finally:
+                lossy.db.close()
+    finally:
+        upstream.close()
     return path
 
 
